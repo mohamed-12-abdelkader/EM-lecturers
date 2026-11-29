@@ -5475,6 +5475,24 @@ router.post(
   }),
 );
 
+// نبض التشغيل من مشغل الفيديو — استلام فقط بدون تخزين (المشاهدة تُسجَّل عبر track-view)
+router.post(
+  '/video/:videoId/heartbeat',
+  authMiddleware(),
+  (_req, res) => {
+    res.status(204).end();
+  },
+);
+
+// أحداث أمان مشغل الفيديو — استلام فقط بدون تخزين
+router.post(
+  '/video/:videoId/security-events',
+  authMiddleware(),
+  (_req, res) => {
+    res.status(204).end();
+  },
+);
+
 // إحصائيات سريعة للكورس (للمدرس أو الأدمن) - نسخة محسنة للأداء
 router.get(
   '/:courseId/students-progress-summary',
