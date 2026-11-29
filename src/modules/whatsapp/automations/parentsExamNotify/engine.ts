@@ -76,9 +76,6 @@ export async function placePending(
     const service = await store.getService();
     const config = service?.config;
     if (!config) return 0;
-    const tz = config.quiet_hours.tz;
-    const start = dayStart(now, tz);
-    const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
     const rows = await store.listUnqueued(now, 200);
     const byTeacher = new Map<number, typeof rows>();
     for (const row of rows) {
@@ -93,28 +90,26 @@ export async function placePending(
 
     let placed = 0;
     for (const [teacherId, teacherRows] of byTeacher) {
-      let daily = await store.countPlacedOnDay(teacherId, start, end);
+      const prefs = await store.getTeacherPrefs(teacherId);
+      const disabled: ExamCohort[] = [];
+      if (!prefs.notify_passed) disabled.push('passed');
+      if (!prefs.notify_failed) disabled.push('failed');
+      if (!prefs.notify_absent) disabled.push('absent');
+      if (disabled.length) await store.cancelPendingCohorts(teacherId, disabled);
+      const allowed = teacherRows.filter((row) => row.immediate || cohortEnabled(prefs, row.cohort));
       let last = await store.lastSlot(teacherId);
       let session: { sessionSlug: string; serviceId: number } | null = null;
-      for (const row of teacherRows) {
-        if (config.daily_cap > 0 && daily >= config.daily_cap) {
-          await store.defer(row.id, end);
-          continue;
-        }
+      for (const row of allowed) {
         const slot = nextScheduledAt({
           now,
           lastSlot: row.immediate ? null : last,
           intervalSeconds: config.interval_seconds,
           jitterSeconds: row.immediate ? 0 : config.jitter_seconds,
           quietHours: config.quiet_hours,
-          dailyCount: daily,
-          dailyCap: config.daily_cap,
+          dailyCount: 0,
+          dailyCap: 0,
           immediate: row.immediate,
         });
-        if (!slot.ok) {
-          await store.defer(row.id, end);
-          continue;
-        }
         if (!session) {
           try {
             session = await store.pickSession(teacherId, row.parentPhone);
@@ -137,7 +132,6 @@ export async function placePending(
         });
         await store.attachJob(row.id, jobId, slot.at);
         if (!row.immediate) last = slot.at;
-        daily += 1;
         placed += 1;
       }
     }
@@ -358,6 +352,7 @@ export async function sendMissing(
       notReady += 1;
       continue;
     }
+    if (!cohortEnabled(prefs, cohort)) continue;
     const received = notifications.some(
       (row) => row.studentId === student.studentId && row.status === 'sent',
     );
@@ -479,7 +474,7 @@ export async function getSettingsView(store: ParentsExamStore) {
     config: service.config,
     sentToday,
     placedToday,
-    dailyCap: service.config.daily_cap,
+    dailyCap: 0,
     upcoming: await store.upcoming(15),
   };
 }
@@ -499,7 +494,7 @@ export function queueViewFromSettings(settings: Awaited<ReturnType<typeof getSet
   return {
     sentToday: settings.sentToday,
     placedToday: settings.placedToday,
-    dailyCap: settings.config.daily_cap,
+    dailyCap: 0,
     upcoming: settings.upcoming,
   };
 }

@@ -38,6 +38,7 @@ const EXAM_SELECT = `
          e.title,
          COALESCE(e.exam_scope, 'course') AS exam_scope,
          e.is_active,
+         e.available_from,
          e.visibility_end_date,
          e.course_id,
          e.grade_id,
@@ -68,6 +69,7 @@ function mapExam(row: QueryResultRow): ExamState {
     title: String(row.title ?? ''),
     scope: row.exam_scope === 'public' ? 'public' : 'course',
     isActive: row.is_active !== false,
+    availableFrom: row.available_from ? new Date(row.available_from) : null,
     visibilityEnd: row.visibility_end_date ? new Date(row.visibility_end_date) : null,
     enabled: row.enabled !== false,
     paused: row.paused === true,
@@ -304,6 +306,11 @@ export class PgParentsExamStore implements ParentsExamStore {
         parsed.template_absent,
       ],
     );
+    const disabled: ExamCohort[] = [];
+    if (!parsed.notify_passed) disabled.push('passed');
+    if (!parsed.notify_failed) disabled.push('failed');
+    if (!parsed.notify_absent) disabled.push('absent');
+    if (disabled.length) await this.cancelPendingCohorts(teacherId, disabled);
     return parsed;
   }
 
@@ -354,6 +361,7 @@ export class PgParentsExamStore implements ParentsExamStore {
              AND ts.auto_send = TRUE
              AND ts.notify_absent = TRUE
          )
+         AND (e.available_from IS NULL OR e.available_from <= $1)
          AND (
            e.is_active = FALSE
            OR (e.visibility_end_date IS NOT NULL AND e.visibility_end_date <= $1)
@@ -535,6 +543,27 @@ export class PgParentsExamStore implements ParentsExamStore {
       await query(
         `UPDATE wa_outbound_jobs
          SET status = 'dead', processed_at = NOW(), last_error = 'cancelled'
+         WHERE id = ANY($1::int[]) AND status IN ('pending', 'failed')`,
+        [jobIds],
+      );
+    }
+    return { notifications: res.rowCount ?? 0 };
+  }
+
+  async cancelPendingCohorts(teacherId: number, cohorts: ExamCohort[]) {
+    if (!cohorts.length) return { notifications: 0 };
+    const res = await query<{ job_id: number | null }>(
+      `UPDATE wa_parent_exam_notifications
+       SET status = 'cancelled'
+       WHERE teacher_id = $1 AND status = 'scheduled' AND immediate = FALSE AND cohort = ANY($2::text[])
+       RETURNING job_id`,
+      [teacherId, cohorts],
+    );
+    const jobIds = res.rows.map((r) => r.job_id).filter((id): id is number => id != null);
+    if (jobIds.length) {
+      await query(
+        `UPDATE wa_outbound_jobs
+         SET status = 'dead', processed_at = NOW(), last_error = 'cohort disabled'
          WHERE id = ANY($1::int[]) AND status IN ('pending', 'failed')`,
         [jobIds],
       );

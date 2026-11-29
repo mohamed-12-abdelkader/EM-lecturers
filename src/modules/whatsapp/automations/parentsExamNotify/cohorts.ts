@@ -27,9 +27,10 @@ export function classifyStudent(input: {
 }
 
 export function isExamClosed(
-  exam: { visibilityEnd: Date | null; isActive: boolean },
+  exam: { visibilityEnd: Date | null; isActive: boolean; availableFrom?: Date | null },
   now: Date,
 ): boolean {
+  if (exam.availableFrom && exam.availableFrom.getTime() > now.getTime()) return false;
   if (!exam.isActive) return true;
   if (exam.visibilityEnd && exam.visibilityEnd.getTime() <= now.getTime()) return true;
   return false;

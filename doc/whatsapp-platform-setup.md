@@ -75,6 +75,7 @@ Log in as **admin** on tenant **default** (`X-Tenant-Subdomain: default` on loca
 | `/admin/whatsapp/sessions` | Create sessions, scan QR, reconnect, delete |
 | `/admin/whatsapp/services` | Enable services, assign multiple numbers (pool + weights) |
 | `/admin/whatsapp/monitor` | Queue stats, conversations, test send |
+| `/admin/whatsapp/parents-exam` | Parent notifications for comprehensive exams |
 
 Suggested session slugs: `support-01`, `support-02`, … for support; `creative-01`, … for creative; `analyst-01`, … for data analyst; `scientific-01`, … for student scientific; `exam-builder-01`, … for exam builder.
 
@@ -211,6 +212,29 @@ All under `/api/whatsapp` — require admin JWT + default tenant:
 | GET | `/conversations` |
 | GET | `/queue/stats` |
 | POST | `/messages/send` |
+| GET/PUT | `/parents-exam/settings` |
+| GET | `/parents-exam/queue` |
+| GET | `/parents-exam/exams` |
+| PUT | `/parents-exam/exams/:examId` |
+| GET | `/parents-exam/exams/:examId/preview` |
+| POST | `/parents-exam/exams/:examId/test` |
+| POST | `/parents-exam/exams/:examId/send` |
+| POST | `/parents-exam/exams/:examId/pause` |
+| POST | `/parents-exam/exams/:examId/resume` |
+| POST | `/parents-exam/exams/:examId/cancel-pending` |
+
+## Parents exam notifications
+
+Service key: `parents_exam_notify` (transactional, no reply).
+
+1. Enable the service and assign a WhatsApp number on `/admin/whatsapp/services`.
+2. Open `/admin/whatsapp/parents-exam`.
+3. Turn on الإرسال التلقائي and the cohorts you want:
+   - ناجح / راسب send after the student submits or the attempt times out.
+   - لم يدخل sends only after the exam has opened (`available_from` is empty or already passed) and then closes (`visibility_end_date` or the exam is deactivated). A future start never counts as closed.
+4. There is no daily cap. Messages are still spaced per teacher by `interval_seconds` (default 30, clamp 15–300) plus `jitter_seconds` (default 10, clamp 0–120), and quiet hours when that stored setting is enabled. The worker sends at most one parent-exam message per WhatsApp number per tick, and will not claim another on that number while one is processing or until `interval_seconds` after the last send. A paused or disabled exam still holds its pending messages.
+5. Test sends one parent immediately.
+6. Replies from parents are marked handled and get no answer.
 
 Webhook (no JWT; HMAC only):
 

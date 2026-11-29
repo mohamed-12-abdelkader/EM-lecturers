@@ -1,3 +1,4 @@
+import { isExamClosed } from './cohorts';
 import type { ExamCohort } from './constants';
 import { DEFAULT_PARENTS_EXAM_CONFIG, DEFAULT_TEACHER_EXAM_PREFS, parseTeacherExamPrefs, type ParentsExamConfig, type TeacherExamPrefs } from './settings';
 import type {
@@ -95,8 +96,14 @@ export class MemoryParentsExamStore implements ParentsExamStore {
   }
 
   async saveTeacherPrefs(teacherId: number, prefs: TeacherExamPrefs): Promise<TeacherExamPrefs> {
-    this.teacherPrefs.set(teacherId, prefs);
-    return prefs;
+    const parsed = parseTeacherExamPrefs(prefs);
+    this.teacherPrefs.set(teacherId, parsed);
+    const disabled: ExamCohort[] = [];
+    if (!parsed.notify_passed) disabled.push('passed');
+    if (!parsed.notify_failed) disabled.push('failed');
+    if (!parsed.notify_absent) disabled.push('absent');
+    if (disabled.length) await this.cancelPendingCohorts(teacherId, disabled);
+    return parsed;
   }
 
   async setExamEnabled(examId: number, enabled: boolean): Promise<ExamState> {
@@ -123,7 +130,7 @@ export class MemoryParentsExamStore implements ParentsExamStore {
       if (!exam.enabled || exam.absentSweptAt) continue;
       const prefs = await this.getTeacherPrefs(exam.teacherId);
       if (!prefs.auto_send || !prefs.notify_absent) continue;
-      const closed = !exam.isActive || (exam.visibilityEnd != null && exam.visibilityEnd.getTime() <= now.getTime());
+      const closed = isExamClosed(exam, now);
       if (closed) out.push(exam);
     }
     return out;
@@ -259,6 +266,22 @@ export class MemoryParentsExamStore implements ParentsExamStore {
     let notifications = 0;
     for (const n of this.notifications) {
       if (n.examId !== examId || n.status !== 'scheduled') continue;
+      n.status = 'cancelled';
+      notifications += 1;
+      if (n.jobId) {
+        const job = this.jobs.find((j) => j.id === n.jobId);
+        if (job && (job.status === 'pending' || job.status === 'failed')) job.status = 'dead';
+      }
+    }
+    return { notifications };
+  }
+
+  async cancelPendingCohorts(teacherId: number, cohorts: ExamCohort[]) {
+    if (!cohorts.length) return { notifications: 0 };
+    let notifications = 0;
+    for (const n of this.notifications) {
+      if (n.teacherId !== teacherId || n.status !== 'scheduled' || n.immediate) continue;
+      if (!cohorts.includes(n.cohort)) continue;
       n.status = 'cancelled';
       notifications += 1;
       if (n.jobId) {

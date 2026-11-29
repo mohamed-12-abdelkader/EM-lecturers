@@ -13,6 +13,7 @@ export interface ExamState {
   title: string;
   scope: 'course' | 'public';
   isActive: boolean;
+  availableFrom: Date | null;
   visibilityEnd: Date | null;
   enabled: boolean;
   paused: boolean;
@@ -127,6 +128,7 @@ export interface ParentsExamStore {
   pickSession(teacherId: number, phone: string | null): Promise<{ sessionSlug: string; serviceId: number }>;
   enqueueJob(input: EnqueueJobInput): Promise<number>;
   cancelPending(examId: number): Promise<{ notifications: number }>;
+  cancelPendingCohorts(teacherId: number, cohorts: ExamCohort[]): Promise<{ notifications: number }>;
   sentOnDay(dayStart: Date, dayEnd: Date): Promise<number>;
   upcoming(limit: number): Promise<UpcomingSend[]>;
 }

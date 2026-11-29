@@ -19,6 +19,7 @@ function exam(partial: Partial<ExamState> = {}): ExamState {
     title: 'امتحان شامل',
     scope: 'course',
     isActive: true,
+    availableFrom: null,
     visibilityEnd: null,
     enabled: true,
     paused: false,
@@ -134,6 +135,27 @@ describe('parent exam templates and cohorts', () => {
     expect(isExamClosed({ isActive: true, visibilityEnd: new Date('2099-01-01') }, new Date())).toBe(
       false,
     );
+    const now = new Date('2026-10-30T14:17:00.000Z');
+    expect(
+      isExamClosed(
+        {
+          isActive: false,
+          availableFrom: new Date('2026-10-30T18:00:00.000Z'),
+          visibilityEnd: new Date('2026-10-31T22:00:00.000Z'),
+        },
+        now,
+      ),
+    ).toBe(false);
+    expect(
+      isExamClosed(
+        {
+          isActive: false,
+          availableFrom: new Date('2026-10-30T12:00:00.000Z'),
+          visibilityEnd: new Date('2026-10-31T22:00:00.000Z'),
+        },
+        now,
+      ),
+    ).toBe(true);
     expect(
       shouldAutoNotify({
         serviceEnabled: true,
@@ -215,7 +237,7 @@ describe('parent exam schedule', () => {
     expect(new Set(stamps).size).toBe(50);
   });
 
-  it('moves a quiet-hours slot to the next open minute and stops at the daily cap', () => {
+  it('moves a quiet-hours slot to the next open minute', () => {
     const now = zonedTimeToUtc(2026, 10, 23, 23, 30, 'Africa/Cairo');
     const slot = nextScheduledAt({
       now,
@@ -234,16 +256,6 @@ describe('parent exam schedule', () => {
     expect(parts.minute).toBe(0);
     expect(parts.day).toBe(24);
 
-    const capped = nextScheduledAt({
-      now,
-      lastSlot: null,
-      intervalSeconds: 30,
-      jitterSeconds: 0,
-      quietHours: quietOff,
-      dailyCount: 400,
-      dailyCap: 400,
-    });
-    expect(capped).toEqual({ ok: false, reason: 'capped' });
     const unlimited = nextScheduledAt({
       now,
       lastSlot: null,
@@ -320,6 +332,15 @@ describe('parent exam notify engine', () => {
     expect(store.notifications[0].skipReason).toBe('invalid_phone');
   });
 
+  it('does not enqueue absences before the exam has opened', async () => {
+    const store = openStore();
+    store.exams.get(7)!.isActive = false;
+    store.exams.get(7)!.availableFrom = new Date('2099-01-01T00:00:00.000Z');
+    const result = await sweepClosedExams(store);
+    expect(result.inserted).toBe(0);
+    expect(store.notifications.filter((row) => row.cohort === 'absent')).toHaveLength(0);
+  });
+
   it('does not enqueue absences while the exam is still open', async () => {
     const store = openStore();
     store.exams.get(7)!.visibilityEnd = new Date('2099-01-01T00:00:00.000Z');
@@ -345,15 +366,18 @@ describe('parent exam notify engine', () => {
     expect(store.notifications).toHaveLength(before);
   });
 
-  it('does not create a second job when the daily cap is already hit', async () => {
+  it('enqueues every ready parent even when many are due together', async () => {
     const store = openStore();
     store.service!.config.daily_cap = 1;
     await notifyFinalizedAttempt(store, 7, 1);
     await notifyFinalizedAttempt(store, 7, 2);
-    expect(store.jobs).toHaveLength(1);
+    expect(store.jobs).toHaveLength(2);
     expect(store.notifications.filter((row) => row.jobId == null && row.status === 'scheduled')).toHaveLength(
-      1,
+      0,
     );
+    const times = store.jobs.map((job) => job.scheduledAt.getTime());
+    expect(times.every((at) => at > store.now().getTime())).toBe(true);
+    expect(new Set(times).size).toBe(2);
   });
 
   it('sends a single immediate test message', async () => {
@@ -405,7 +429,13 @@ describe('parent exam notify engine', () => {
   it('sends missing parent messages for a muted past exam and skips anyone already sent', async () => {
     const store = openStore();
     store.exams.get(7)!.enabled = false;
-    store.teacherPrefs.set(1, { ...DEFAULT_TEACHER_EXAM_PREFS, auto_send: false });
+    store.teacherPrefs.set(1, {
+      ...DEFAULT_TEACHER_EXAM_PREFS,
+      auto_send: false,
+      notify_passed: true,
+      notify_failed: true,
+      notify_absent: true,
+    });
     const first = await sendMissing(store, 7);
     expect(first.placed).toBe(2);
     expect(store.jobs.map((job) => job.studentId).sort()).toEqual([1, 2]);
@@ -421,6 +451,44 @@ describe('parent exam notify engine', () => {
     expect(afterClose.placed).toBeGreaterThan(0);
   });
 
+  it('does not send a disabled parent type from send-missing or auto-send', async () => {
+    const store = openStore();
+    store.teacherPrefs.set(1, {
+      ...DEFAULT_TEACHER_EXAM_PREFS,
+      auto_send: true,
+      notify_passed: true,
+      notify_failed: false,
+      notify_absent: false,
+    });
+    expect(await notifyFinalizedAttempt(store, 7, 1)).toBe('enqueued');
+    expect(await notifyFinalizedAttempt(store, 7, 2)).toBe('ignored');
+    store.exams.get(7)!.isActive = false;
+    const missing = await sendMissing(store, 7);
+    expect(missing.placed).toBe(0);
+    expect(store.jobs.map((job) => job.studentId)).toEqual([1]);
+    expect(store.notifications.some((row) => row.cohort === 'failed' && row.status === 'scheduled')).toBe(
+      false,
+    );
+    expect(store.notifications.some((row) => row.cohort === 'absent' && row.status === 'scheduled')).toBe(
+      false,
+    );
+  });
+
+  it('cancels queued messages when the teacher turns a type off', async () => {
+    const store = openStore();
+    expect(await notifyFinalizedAttempt(store, 7, 2)).toBe('enqueued');
+    expect(store.jobs[0]?.status).toBe('pending');
+    await store.saveTeacherPrefs(1, {
+      ...DEFAULT_TEACHER_EXAM_PREFS,
+      auto_send: true,
+      notify_passed: true,
+      notify_failed: false,
+      notify_absent: true,
+    });
+    expect(store.notifications.find((row) => row.studentId === 2)?.status).toBe('cancelled');
+    expect(store.jobs[0]?.status).toBe('dead');
+  });
+
   it('schedules again after a scheduled parent message is removed', async () => {
     const store = openStore();
     await notifyFinalizedAttempt(store, 7, 1);
@@ -434,7 +502,7 @@ describe('parent exam notify engine', () => {
     ).toBe(true);
   });
 
-  it('paces each teacher on their own number and cap', async () => {
+  it('sends each teacher from their own number with no shared cap', async () => {
     const store = openStore();
     store.service!.config.daily_cap = 1;
     store.teacherPrefs.set(2, {
@@ -450,8 +518,8 @@ describe('parent exam notify engine', () => {
     await notifyFinalizedAttempt(store, 7, 1);
     await notifyFinalizedAttempt(store, 7, 2);
     await notifyFinalizedAttempt(store, 8, 9);
-    expect(store.jobs.map((job) => job.sessionSlug).sort()).toEqual(['t1-01', 't2-01']);
-    expect(store.jobs.filter((job) => job.sessionSlug === 't1-01')).toHaveLength(1);
+    expect(store.jobs.map((job) => job.sessionSlug).sort()).toEqual(['t1-01', 't1-01', 't2-01']);
+    expect(store.jobs.filter((job) => job.sessionSlug === 't1-01')).toHaveLength(2);
     expect((await store.listExams(2)).map((row) => row.id)).toEqual([8]);
   });
 });
@@ -490,7 +558,9 @@ describe('parents exam pace gate and inbound', () => {
     );
     expect(twoSessions.map((job) => job.id).sort()).toEqual([2, 3, 4]);
   });
+});
 
+describe('parents exam inbound', () => {
   it('handles a parent reply without sending anything back', async () => {
     const result = await onParentsExamInbound({
       sessionSlug: 'parents-01',

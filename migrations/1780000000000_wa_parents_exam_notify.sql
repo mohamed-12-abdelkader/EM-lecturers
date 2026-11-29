@@ -19,7 +19,7 @@ VALUES (
     "pass_percentage": 50,
     "interval_seconds": 30,
     "jitter_seconds": 10,
-    "daily_cap": 400,
+    "daily_cap": 0,
     "quiet_hours": { "enabled": true, "start": "23:00", "end": "08:00", "tz": "Africa/Cairo" }
   }'::jsonb
 )
