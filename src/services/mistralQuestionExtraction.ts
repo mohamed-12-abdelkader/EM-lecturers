@@ -19,100 +19,58 @@ import { config, HttpError, logger, uploadBufferToCloudinary } from '../utils';
 import { isDeepSeekChatModel, resolveChatModel } from '../config/questionExtractionModels';
 import { expandMultiPartQuestions, foldSingletonPassages } from '../utils/expandMultiPartQuestions';
 import { MistralOcrService, parsePdfPageRange, type MistralOcrResult } from './mistralOcr';
+import {
+  cleanOptionLabel,
+  detectLabelScheme,
+  labelAt,
+  labelRank,
+  orderOptionsByLabel,
+  remapAnswerIndex,
+} from '../utils/optionLabels';
+import { refineOcrFigures } from './ocrFigureRefine';
+import { type Box, type ComposePart, boxFromOcr, composeFiguresDataUri } from './ocrFigureCrop';
+import {
+  imageRaster,
+  pdfPagesWithoutText,
+  renderPdfPages,
+  type PageRaster,
+} from './ocrPageRaster';
 import * as fs from 'node:fs';
 
 const ARABIC_OPTION_LABELS = ['أ', 'ب', 'ج', 'د', 'هـ', 'و', 'ز', 'ح', 'ط', 'ي'];
-const ENGLISH_OPTION_LABELS = ['a', 'b', 'c', 'd', 'e'];
-
-function defaultOptionLabels(count: number, existing: Array<{ label?: string }>): string[] {
-  const raw = existing.map((o) => (o.label ?? '').trim().toLowerCase()).filter(Boolean);
-  const englishHits = raw.filter((l) => /^[a-e]$/.test(l)).length;
-  const arabicHits = raw.filter((l) => /^[أابجده]$/.test(l)).length;
-  const pool =
-    englishHits > arabicHits ? ENGLISH_OPTION_LABELS : ARABIC_OPTION_LABELS;
-  return Array.from({ length: count }, (_, i) => pool[i] ?? String(i + 1));
-}
 
 type InternalQuestionImage = MistralQuestionImage & {
   image_base64?: string;
 };
 
-const LABEL_TO_INDEX: Record<string, number> = {
-  أ: 0,
-  ا: 0,
-  a: 0,
-  A: 0,
-  '1': 0,
-  ب: 1,
-  b: 1,
-  B: 1,
-  '2': 1,
-  ج: 2,
-  c: 2,
-  C: 2,
-  '3': 2,
-  د: 3,
-  d: 3,
-  D: 3,
-  '4': 3,
-  هـ: 4,
-  ه: 4,
-  e: 4,
-  E: 4,
-  '5': 4,
-  و: 5,
-  f: 5,
-  F: 5,
-  '6': 5,
-  ز: 6,
-  g: 6,
-  G: 6,
-  '7': 6,
-  ح: 7,
-  h: 7,
-  H: 7,
-  '8': 7,
-  ط: 8,
-  i: 8,
-  I: 8,
-  '9': 8,
-  ي: 9,
-  j: 9,
-  J: 9,
-  '10': 9,
-};
-
+/** Index of the option an answer label points to («ب», «(2)», «b») — null if none. */
 function resolveCorrectIndex(
   label: string | null | undefined,
   options: Array<{ label: string }>,
 ): number | null {
   if (!label?.trim()) return null;
-
-  const normalized = label.trim();
+  const wanted = cleanOptionLabel(label);
   const byLabel = options.findIndex(
-    (o) =>
-      o.label.trim() === normalized || o.label.trim().toLowerCase() === normalized.toLowerCase(),
+    (o) => cleanOptionLabel(o.label) === wanted || cleanOptionLabel(o.label).toLowerCase() === wanted.toLowerCase(),
   );
   if (byLabel >= 0) return byLabel;
 
-  const mapped = LABEL_TO_INDEX[normalized];
-  if (mapped != null && mapped < options.length) return mapped;
+  const scheme = detectLabelScheme(options.map((o) => o.label));
+  const rank = labelRank(wanted, scheme);
+  if (rank != null) {
+    const byRank = options.findIndex((o) => labelRank(o.label, scheme) === rank);
+    if (byRank >= 0) return byRank;
+  }
   return null;
 }
 
+/** Options in label order (أ→د, 1→4, a→d); unknown/mixed labels keep their order. */
 function sortMcqOptions<T extends { label: string }>(options: T[]): T[] {
-  return [...options].sort((a, b) => {
-    const ia = LABEL_TO_INDEX[a.label.trim()] ?? LABEL_TO_INDEX[a.label.trim().toLowerCase()] ?? 99;
-    const ib = LABEL_TO_INDEX[b.label.trim()] ?? LABEL_TO_INDEX[b.label.trim().toLowerCase()] ?? 99;
-    return ia - ib;
-  });
+  return orderOptionsByLabel(options).options;
 }
 
 function normalizeOptionLabel(raw: string): string {
-  const ch = raw.trim();
-  if (ch === 'ا' || ch === 'إ' || ch === 'آ') return 'أ';
-  if (ch === 'ه') return 'هـ';
-  return ch;
+  return cleanOptionLabel(raw);
 }
 
 function clampConfidence(value: unknown): number | undefined {
@@ -316,17 +274,27 @@ function normalizeQuestionLayout(q: MistralExtractedQuestion): {
 }
 
 function normalizeQuestion(q: MistralExtractedQuestion): MistralExtractedQuestion {
-  const rawOptions = q.options ?? [];
-  const fallbackLabels = defaultOptionLabels(rawOptions.length, rawOptions);
-  const options = sortMcqOptions(
-    rawOptions
-      .map((opt, i) => ({
-        label: opt.label?.trim() || fallbackLabels[i] || String(i + 1),
+  const kept = (q.options ?? [])
+    .map((opt, i) => {
+      const imageIds = [opt.image_id, ...(opt.image_ids ?? [])]
+        .map((id) => (typeof id === 'string' ? id.trim() : ''))
+        .filter((id, k, arr) => id && arr.indexOf(id) === k);
+      return {
+        rawIndex: i,
+        label: opt.label ?? '',
         text: sanitizeQuestionFormatting(opt.text ?? ''),
-        image_id: opt.image_id?.trim() || undefined,
-      }))
-      .filter((opt) => opt.label || opt.text || opt.image_id),
-  );
+        ...(imageIds.length ? { image_id: imageIds[0] } : {}),
+        ...(imageIds.length > 1 ? { image_ids: imageIds } : {}),
+      };
+    })
+    .filter((opt) => cleanOptionLabel(opt.label) || opt.text || opt.image_id);
+  // Answer index from the model points at its own option order — follow the option.
+  const ordered = orderOptionsByLabel(kept);
+  const options = ordered.options.map(({ rawIndex: _rawIndex, ...opt }) => opt);
+  const rawAnswerIndex =
+    q.correct_answer_index != null && q.correct_answer_index >= 0
+      ? kept.findIndex((opt) => opt.rawIndex === q.correct_answer_index)
+      : -1;
   const questionImages = (q.question_images ?? [])
     .map((image) => ({
       image_id: image.image_id?.trim(),
@@ -339,8 +307,7 @@ function normalizeQuestion(q: MistralExtractedQuestion): MistralExtractedQuestio
     }))
     .filter((image) => image.image_id) as MistralQuestionImage[];
 
-  let correctAnswerIndex =
-    q.correct_answer_index != null && q.correct_answer_index >= 0 ? q.correct_answer_index : null;
+  let correctAnswerIndex = remapAnswerIndex(rawAnswerIndex, ordered.from);
 
   if (correctAnswerIndex != null && correctAnswerIndex >= options.length) {
     correctAnswerIndex = null;
@@ -360,7 +327,7 @@ function normalizeQuestion(q: MistralExtractedQuestion): MistralExtractedQuestio
     const label = options[correctAnswerIndex]?.label ?? null;
     return {
       number: q.number,
-      source_number: q.source_number?.trim() || String(q.number),
+      source_number: normalizeEasternDigits(q.source_number?.trim() || '') || String(q.number),
       question_text: layout.question_text,
       intro_text: layout.intro_text,
       stimulus_text: layout.stimulus_text,
@@ -383,7 +350,7 @@ function normalizeQuestion(q: MistralExtractedQuestion): MistralExtractedQuestio
 
   return {
     number: q.number,
-    source_number: q.source_number?.trim() || String(q.number),
+    source_number: normalizeEasternDigits(q.source_number?.trim() || '') || String(q.number),
     question_text: layout.question_text,
     intro_text: layout.intro_text,
     stimulus_text: layout.stimulus_text,
@@ -542,6 +509,32 @@ function extractOcrImages(ocr: MistralOcrResult): InternalQuestionImage[] {
   );
 }
 
+/** «<table>…</table>» → pipe rows, so table rows read like text under their question. */
+function htmlTableToRows(html: string): string {
+  const rows = [...html.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/gi)].map((row) =>
+    [...row[1].matchAll(/<t[hd][^>]*>([\s\S]*?)<\/t[hd]>/gi)]
+      .map((cell) => cell[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim())
+      .join(' | '),
+  );
+  return rows.filter(Boolean).map((r) => `| ${r} |`).join('\n');
+}
+
+/** Replaces «[tbl-0.html](tbl-0.html)» placeholders with the table's rows. */
+function inlineTables(page: MistralOcrResult['pages'][number]): string {
+  let markdown = page.markdown;
+  for (const table of page.tables ?? []) {
+    if (!table.content) continue;
+    const rows = table.format === 'markdown' ? table.content.trim() : htmlTableToRows(table.content);
+    if (!rows) continue;
+    const id = table.id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const placeholder = new RegExp(`\\[[^\\]]*\\]\\(${id}\\)`, 'g');
+    if (placeholder.test(markdown)) {
+      markdown = markdown.replace(placeholder, `[جدول ${table.id}]\n${rows}`);
+    }
+  }
+  return markdown;
+}
+
 function buildDocumentContext(ocr: MistralOcrResult): string {
   return ocr.pages
     .map((page) => {
@@ -579,7 +572,7 @@ function buildDocumentContext(ocr: MistralOcrResult): string {
 
       return [
         `PAGE ${page.index}`,
-        page.markdown,
+        inlineTables(page),
         imageContext ? `IMAGE_CONTEXT:\n${imageContext}` : null,
         tableContext ? `TABLE_CONTEXT:\n${tableContext}` : null,
       ]
@@ -818,32 +811,37 @@ function attachOcrImages(
 
     // أضف صور الاختيارات المشار إليها بـ options[].image_id حتى تُرفع وتُربط
     for (const opt of question.options ?? []) {
-      const imageId = opt.image_id?.trim();
-      if (!imageId || seen.has(imageId)) continue;
-      const ocrImage = imagesById.get(imageId);
-      refs.push({
-        image_id: imageId,
-        page_index: ocrImage?.page_index ?? null,
-        image_type: ocrImage?.image_type || 'choice_option',
-        short_description: ocrImage?.short_description,
-        summary: ocrImage?.summary,
-        educational_relevance: ocrImage?.educational_relevance,
-      });
-      seen.add(imageId);
+      for (const rawId of [opt.image_id, ...(opt.image_ids ?? [])]) {
+        const imageId = rawId?.trim();
+        if (!imageId || seen.has(imageId)) continue;
+        const ocrImage = imagesById.get(imageId);
+        refs.push({
+          image_id: imageId,
+          page_index: ocrImage?.page_index ?? null,
+          // A picture used as an answer choice is a choice image, whatever OCR called it.
+          image_type: 'choice_option',
+          short_description: ocrImage?.short_description,
+          summary: ocrImage?.summary,
+          educational_relevance: ocrImage?.educational_relevance,
+        });
+        seen.add(imageId);
+      }
     }
 
+    const usedByOptions = optionImageIds(question);
     return {
       ...question,
       question_images: refs
         .map((ref) => {
           const image = imagesById.get(ref.image_id);
-          if (!image) return ref;
+          if (!image) return usedByOptions.has(ref.image_id) ? { ...ref, image_type: 'choice_option' } : ref;
           return {
             ...image,
             ...ref,
             image_base64: image.image_base64,
+            page_index: ref.page_index ?? image.page_index ?? null,
             image_url: ref.image_url || image.image_url,
-            image_type: ref.image_type || image.image_type,
+            image_type: usedByOptions.has(ref.image_id) ? 'choice_option' : ref.image_type || image.image_type,
             short_description: ref.short_description || image.short_description,
             summary: ref.summary || image.summary,
             educational_relevance: ref.educational_relevance || image.educational_relevance,
@@ -1054,7 +1052,10 @@ function extractOptionsFromFalseNumberedSlice(
   return options;
 }
 
-/** تنظيف options: احذف أسئلة مسحوبة، ثبّت أ–د (4 كحد للأرابيك MCQ)، أزل التكرار. */
+/**
+ * تنظيف options: احذف أسئلة مسحوبة والتكرار، ورتّب حسب الوسم المطبوع (أ→د، 1→4، a→d)
+ * بدون تغيير نوع الوسم. الإجابة الصحيحة تتبع اختيارها بعد الحذف/الترتيب.
+ */
 function sanitizeMcqOptions(
   question: MistralExtractedQuestion,
   allQuestions: MistralExtractedQuestion[],
@@ -1066,41 +1067,46 @@ function sanitizeMcqOptions(
     .filter((s) => s.length > 24);
 
   const raw = [...(question.options || [])];
-  const cleaned: typeof raw = [];
+  const kept: Array<{ opt: (typeof raw)[number]; rawIndex: number }> = [];
   const seenText = new Set<string>();
 
-  for (const opt of sortMcqOptions(raw)) {
+  raw.forEach((opt, rawIndex) => {
     const label = normalizeOptionLabel(opt.label);
-    if (label === 'هـ' || label === 'و') continue; // امتحانات العربي هنا غالبًا أ–د فقط
-
     if (opt.image_id) {
-      cleaned.push({ ...opt, label: label || opt.label });
-      continue;
+      kept.push({ opt: { ...opt, label: label || opt.label }, rawIndex });
+      return;
     }
 
     const text = (opt.text || '').trim();
-    if (!text) continue;
-    if (looksLikeLeakedQuestionStem(text)) continue;
-    if (otherStems.some((stem) => text === stem || (text.length > 30 && stem.includes(text)) || (stem.length > 30 && text.includes(stem.slice(0, 48))))) {
-      continue;
+    if (!text) return;
+    if (looksLikeLeakedQuestionStem(text)) return;
+    if (otherStems.some((stem) => text === stem || (text.length > 60 && stem.includes(text)) || (stem.length > 30 && text.includes(stem.slice(0, 48))))) {
+      return;
     }
-    const key = text.replace(/\s+/g, ' ');
-    if (seenText.has(key)) continue;
+    // Same text twice is a model duplicate unless the labels differ (exams do repeat
+    // a value under two labels).
+    const key = `${label}|${text.replace(/\s+/g, ' ')}`;
+    if (seenText.has(key) || (!label && seenText.has(`|${text.replace(/\s+/g, ' ')}`))) return;
     seenText.add(key);
-    cleaned.push({ ...opt, label: label || opt.label, text });
+    kept.push({ opt: { ...opt, label: label || opt.label, text }, rawIndex });
+  });
+
+  const ordered = orderOptionsByLabel(kept.map((k) => k.opt));
+  const options = ordered.options.slice(0, MAX_MCQ_OPTIONS);
+  const oldAnswer = question.correct_answer_index;
+  let correctAnswerIndex: number | null = null;
+  if (oldAnswer != null && oldAnswer >= 0) {
+    const j = ordered.from.findIndex((k) => kept[k].rawIndex === oldAnswer);
+    correctAnswerIndex = j >= 0 && j < options.length ? j : null;
   }
 
-  const labels = ['أ', 'ب', 'ج', 'د'] as const;
-  // حافظ على ربط label→text الأصلي بعد الفرز؛ لا تُعد تسمية النصوص بترتيب الفهرس إلا إذا كان الحرف مفقوداً/غير صالح
-  const capped = sortMcqOptions(
-    cleaned.slice(0, 4).map((opt, i) => {
-      const own = normalizeOptionLabel(String(opt.label || '').trim());
-      const label = (labels as readonly string[]).includes(own) ? own : labels[i];
-      return { ...opt, label };
-    }),
-  );
-
-  return { ...question, options: capped };
+  return {
+    ...question,
+    options,
+    correct_answer_index: correctAnswerIndex,
+    correct_answer:
+      correctAnswerIndex != null ? options[correctAnswerIndex].label : oldAnswer != null ? null : question.correct_answer ?? null,
+  };
 }
 
 function hydrateOptionImageUrls(questions: MistralExtractedQuestion[]): MistralExtractedQuestion[] {
@@ -1114,8 +1120,119 @@ function hydrateOptionImageUrls(questions: MistralExtractedQuestion[]): MistralE
       options: (q.options || []).map((opt) => {
         if (!opt.image_id) return opt;
         const image_url = opt.image_url || urlById.get(opt.image_id);
-        return image_url ? { ...opt, image_url } : opt;
+        const image_urls = (opt.image_ids ?? [])
+          .map((id) => urlById.get(id))
+          .filter((url): url is string => Boolean(url));
+        return {
+          ...opt,
+          ...(image_url ? { image_url } : {}),
+          ...(image_urls.length > 1 ? { image_urls } : {}),
+        };
       }),
+    };
+  });
+}
+
+/**
+ * Options that only name a labelled figure («الشكل (أ)», «(ب)») while the question has
+ * exactly that many figures: give each option its figure, matched by position on the
+ * page (first label = rightmost in RTL).
+ */
+function bindFigureReferenceOptions(
+  questions: MistralExtractedQuestion[],
+  positions: Map<string, FigurePosition>,
+): MistralExtractedQuestion[] {
+  return questions.map((q) => {
+    const options = q.options ?? [];
+    if (options.length < MIN_MCQ_OPTIONS || options.some((o) => o.image_id)) return q;
+    const refersToFigure = (text: string, label: string) => {
+      const t = text.replace(/\s+/g, ' ').trim();
+      if (!t) return true;
+      const l = cleanOptionLabel(label);
+      const inner = cleanOptionLabel(t.replace(/^(?:ال)?(?:شكل|رسم|figure|fig\.?)\s*/i, ''));
+      return inner === l || inner === '';
+    };
+    // «الشكل (ج)» under label أ: the model numbered figures by position. When the option
+    // texts are just the labels in another order, each option means its own label's figure.
+    const figureLabel = (text: string) =>
+      cleanOptionLabel(text.replace(/\s+/g, ' ').trim().replace(/^(?:ال)?(?:شكل|رسم|figure|fig\.?)\s*/i, ''));
+    const labels = options.map((o) => cleanOptionLabel(o.label));
+    const named = options.map((o) => figureLabel(o.text ?? ''));
+    const isPermutation =
+      named.every(Boolean) &&
+      [...named].sort().join('|') === [...labels].sort().join('|') &&
+      options.every((o) => /^(?:ال)?(?:شكل|رسم|figure|fig\.?)\s*/i.test((o.text ?? '').trim()) || (o.text ?? '').trim().length <= 5);
+    if (isPermutation) {
+      options.forEach((o, i) => {
+        o.text = (o.text ?? '').replace(/\(?\s*[^\s()]+\s*\)?\s*$/, `(${labels[i]})`);
+      });
+    }
+    if (!options.every((o) => refersToFigure(o.text ?? '', o.label))) return q;
+    const figures = (q.question_images ?? []).filter(
+      (img) => !(img.image_type || '').toLowerCase().includes('table') && positions.has(img.image_id),
+    );
+    if (figures.length !== options.length) return q;
+    const scheme = detectLabelScheme(options.map((o) => o.label));
+    const rtl = scheme !== 'latin' && scheme !== 'LATIN' && scheme !== 'roman' && scheme !== 'ROMAN';
+    const ordered = orderImagesSpatially(figures, positions, rtl);
+    const ids = new Set(ordered.map((img) => img.image_id));
+    return {
+      ...q,
+      options: options.map((o, i) => ({ ...o, image_id: ordered[i].image_id })),
+      question_images: (q.question_images ?? []).map((img) =>
+        ids.has(img.image_id) ? { ...img, image_type: 'choice_option' } : img,
+      ),
+    };
+  });
+}
+
+/** «choice_option» images no option uses are figures of the question itself. */
+function retypeOrphanChoiceImages(questions: MistralExtractedQuestion[]): MistralExtractedQuestion[] {
+  return questions.map((q) => {
+    const used = optionImageIds(q);
+    return {
+      ...q,
+      question_images: (q.question_images ?? []).map((img) =>
+        !used.has(img.image_id) && (img.image_type || '').toLowerCase().includes('choice')
+          ? { ...img, image_type: 'question_figure' }
+          : img,
+      ),
+    };
+  });
+}
+
+/**
+ * Photographed books print أ/ب/ج/د inside coloured badges the model cannot always read,
+ * so it falls back to 1/2/3/4. When the OCR text of that question shows no printed
+ * number markers and the rest of the document uses Arabic letters, use letters too.
+ */
+function fixUnprintedDigitLabels(
+  questions: MistralExtractedQuestion[],
+  documentTextWithContext: string,
+): MistralExtractedQuestion[] {
+  const documentText = stripContextSections(documentTextWithContext);
+  const schemes = questions
+    .filter((q) => (q.options ?? []).length >= MIN_MCQ_OPTIONS)
+    .map((q) => detectLabelScheme((q.options ?? []).map((o) => o.label)));
+  const arabic = schemes.filter((s) => s === 'arabic').length;
+  if (schemes.length === 0 || arabic / schemes.length < 0.6) return questions;
+
+  return questions.map((q, index) => {
+    const options = q.options ?? [];
+    if (options.length < MIN_MCQ_OPTIONS) return q;
+    if (detectLabelScheme(options.map((o) => o.label)) !== 'digit') return q;
+    if (!options.every((o, i) => cleanOptionLabel(o.label) === String(i + 1))) return q;
+    // Look in this question's OCR text; if it cannot be located, in the whole document.
+    const slice = findQuestionSlice(documentText, q, questions[index + 1]);
+    const body = normalizeEasternDigits(slice ? slice.slice(slice.indexOf('\n') + 1) : documentText);
+    const printed = (n: number) =>
+      new RegExp(`(?:^|\\n)[ \\t]*[-*]?[ \\t]*[(\\[]?${n}[ \\t]*[)\\].\\-:][ \\t]*\\S`).test(body);
+    if (printed(1) && printed(2)) return q;
+    return {
+      ...q,
+      options: options.map((o, i) => ({ ...o, label: labelAt(i, 'arabic') })),
+      correct_answer:
+        q.correct_answer_index != null ? labelAt(q.correct_answer_index, 'arabic') : q.correct_answer,
     };
   });
 }
@@ -1300,7 +1417,8 @@ function findQuestionSlice(
 }
 
 function extractQuestionStemFromSlice(slice: string): string {
-  const labelRe = /(?:^|[\s\n])(?:\(|\[)?[أابجدهـ](?:\)|\]|[)）.\-:])/;
+  // Options start at a label «أ)» or at a markdown list item (OCR turns option badges into «- »).
+  const labelRe = /(?:^|[\s\n])(?:\(|\[)?[أابجدهـ](?:\)|\]|[)）.\-:])|\n\s*[-*•]\s/;
   const idx = slice.search(labelRe);
   let stem = (idx >= 0 ? slice.slice(0, idx) : slice).trim();
   stem = stem.replace(/^\s*\d{1,3}\s*[)）．.\-:]*\s*/, '').trim();
@@ -1340,12 +1458,23 @@ function mergeTextOptions(
  * إذا رجّع النموذج اختيارين فقط (مثل صف علوي من شبكة 2×2) أو أسقط نصًا — أكمل/ادمج من مقطع OCR.
  * يدعم أيضًا خطأ OCR الشائع: ترقيم الاختيارات ٢)٣)٤)٥) بدل أ)ب)ج)د).
  */
+/** Page markdown only — drops the IMAGE_CONTEXT / TABLE_CONTEXT description sections. */
+function stripContextSections(documentText: string): string {
+  return documentText.replace(/\n\n(?:IMAGE_CONTEXT|TABLE_CONTEXT):\n[\s\S]*?(?=\n\n---\n\n|$)/g, '');
+}
+
 function repairSparseTextOptions(
   questions: MistralExtractedQuestion[],
-  documentText: string,
+  documentTextWithContext: string,
+  opts: { repairOptions?: boolean } = {},
 ): MistralExtractedQuestion[] {
+  const documentText = stripContextSections(documentTextWithContext);
+  const repairOptions = opts.repairOptions ?? true;
   return questions.map((question, index) => {
     if ((question.options || []).some((o) => o.image_id)) return question;
+    // The OCR-slice repair only understands أ/ب/ج/د — leave 1/2/3/4, a/b/c/d alone.
+    const scheme = detectLabelScheme((question.options || []).map((o) => o.label));
+    if (scheme && scheme !== 'arabic') return question;
 
     const slice =
       findQuestionSlice(documentText, question, questions[index + 1]) ||
@@ -1356,7 +1485,10 @@ function repairSparseTextOptions(
     let next = question;
     const textOpts = (question.options || []).filter((o) => (o.text || '').trim());
     const uniqueTexts = new Set(textOpts.map((o) => (o.text || '').trim()));
-    const needsRepair = textOpts.length < 4 || uniqueTexts.size < Math.min(3, textOpts.length);
+    // Recovering options from raw OCR text is a fallback for text-only parsing; a model
+    // that saw the page images already reported the options it saw.
+    const needsRepair =
+      repairOptions && (textOpts.length < 4 || uniqueTexts.size < Math.min(3, textOpts.length));
 
     if (needsRepair) {
       const keepClean = (opts: Array<{ label: string; text: string }>) =>
@@ -1395,6 +1527,10 @@ function repairSparseTextOptions(
       };
     }
 
+    // Rebuilding the stem from raw OCR is also a text-only fallback: a model that saw the
+    // page wrote the stem it saw, even a short one («الأمبير»).
+    if (!repairOptions) return next;
+
     const recoveredStem = extractQuestionStemFromSlice(slice);
     const current = (next.question_text || '').trim();
     if (
@@ -1406,7 +1542,10 @@ function repairSparseTextOptions(
     }
     const currentHead = current.slice(0, 20);
     const recoveredHead = recoveredStem.slice(0, 20);
+    // Only rebuild when the model's own text is clearly cut short; the OCR slice runs to
+    // the next question and is noisier than a complete model answer.
     if (
+      current.length < 25 &&
       recoveredStem.length >= 24 &&
       recoveredStem.length > current.length + 8 &&
       (current.length < 40 ||
@@ -1472,10 +1611,38 @@ function resolveOcrImageById(
 /**
  * يربط صور OCR / مراجع markdown باختيارات أ–د عندما تكون الاختيارات رسومات.
  */
+/** Reading order on the page: rows top→bottom, right→left in RTL (left→right otherwise). */
+function orderImagesSpatially<T extends { image_id: string }>(
+  images: T[],
+  positions: Map<string, FigurePosition>,
+  rtl: boolean,
+): T[] {
+  const placed = images.map((img, order) => ({ img, order, pos: positions.get(img.image_id) }));
+  if (placed.some((p) => !p.pos)) return images;
+  placed.sort((a, b) => a.pos!.page - b.pos!.page || a.pos!.box.y0 - b.pos!.box.y0);
+  const rows: Array<typeof placed> = [];
+  for (const p of placed) {
+    const row = rows[rows.length - 1];
+    const head = row?.[0]?.pos;
+    const overlap = head
+      ? Math.min(head.box.y1, p.pos!.box.y1) - Math.max(head.box.y0, p.pos!.box.y0)
+      : -1;
+    if (head && head.page === p.pos!.page && overlap > 0.4 * Math.min(head.box.y1 - head.box.y0, p.pos!.box.y1 - p.pos!.box.y0)) {
+      row.push(p);
+    } else {
+      rows.push([p]);
+    }
+  }
+  return rows.flatMap((row) =>
+    row.sort((a, b) => (rtl ? b.pos!.box.x0 - a.pos!.box.x0 : a.pos!.box.x0 - b.pos!.box.x0)).map((p) => p.img),
+  );
+}
+
 function repairImageChoiceOptions(
   questions: MistralExtractedQuestion[],
   ocrImages: InternalQuestionImage[],
   documentText: string,
+  positions: Map<string, FigurePosition> = new Map(),
 ): MistralExtractedQuestion[] {
   const usedImageIds = new Set<string>();
   for (const q of questions) {
@@ -1484,9 +1651,11 @@ function repairImageChoiceOptions(
     }
   }
 
-  const labels = ['أ', 'ب', 'ج', 'د'] as const;
-
   return questions.map((question, index) => {
+    // Open questions (explain / calculate) have no options — never invent image choices.
+    if ((question.options || []).length < MIN_MCQ_OPTIONS) return question;
+    const scheme = detectLabelScheme((question.options || []).map((o) => o.label));
+    const rtl = scheme !== 'latin' && scheme !== 'LATIN' && scheme !== 'roman' && scheme !== 'ROMAN';
     const textOpts = (question.options || []).filter((o) => (o.text || '').trim());
     const existingImageOpts = (question.options || []).filter((o) => o.image_id);
 
@@ -1562,6 +1731,12 @@ function repairImageChoiceOptions(
       return question;
     }
 
+    remaining.splice(0, remaining.length, ...orderImagesSpatially(remaining, positions, rtl));
+    const count = Math.min(MAX_MCQ_OPTIONS, Math.max(4, (question.options || []).length));
+    const labels = Array.from(
+      { length: count },
+      (_, i) => normalizeOptionLabel(question.options?.[i]?.label ?? '') || labelAt(i, scheme),
+    );
     const assigned: Array<{ label: string; text: string; image_id: string }> = [];
     for (const label of labels) {
       const existingId = already.get(label);
@@ -1611,6 +1786,135 @@ function repairImageChoiceOptions(
       question_text: cleanQuestionTextFromOptionLeak(question.question_text || '', assigned),
     };
   });
+}
+
+type FigurePosition = { page: number; box: Box };
+
+/** Page + box (OCR coords) of every OCR image/table crop, by image id. */
+function collectFigurePositions(ocr: MistralOcrResult): Map<string, FigurePosition> {
+  const out = new Map<string, FigurePosition>();
+  for (const page of ocr.pages) {
+    for (const image of page.images) {
+      const box = boxFromOcr(image);
+      if (box) out.set(image.id, { page: page.index, box });
+    }
+  }
+  return out;
+}
+
+/** Image ids the model wrote («img-0», «p1-img-0.jpeg») → the exact OCR ids. */
+function canonicalizeImageIds(
+  questions: MistralExtractedQuestion[],
+  ocrImages: InternalQuestionImage[],
+): MistralExtractedQuestion[] {
+  const fix = (id: string | undefined) => {
+    if (!id) return id;
+    return resolveOcrImageById(ocrImages, id)?.image_id ?? id;
+  };
+  return questions.map((q) => {
+    const seen = new Set<string>();
+    const questionImages = (q.question_images ?? [])
+      .map((img) => ({ ...img, image_id: fix(img.image_id) as string }))
+      .filter((img) => img.image_id && !seen.has(img.image_id) && seen.add(img.image_id));
+    return {
+      ...q,
+      question_images: questionImages,
+      options: (q.options ?? []).map((opt) => {
+        const ids = [opt.image_id, ...(opt.image_ids ?? [])]
+          .map((id) => fix(id))
+          .filter((id, k, arr): id is string => Boolean(id) && arr.indexOf(id) === k);
+        const rest = { ...opt };
+        delete rest.image_id;
+        delete rest.image_ids;
+        return {
+          ...rest,
+          ...(ids.length ? { image_id: ids[0] } : {}),
+          ...(ids.length > 1 ? { image_ids: ids } : {}),
+        };
+      }),
+    };
+  });
+}
+
+/** Image ids used by options (all parts when an option has several pictures). */
+function optionImageIds(question: MistralExtractedQuestion): Set<string> {
+  const ids = new Set<string>();
+  for (const opt of question.options ?? []) {
+    for (const id of [opt.image_id, ...(opt.image_ids ?? [])]) if (id) ids.add(id);
+  }
+  return ids;
+}
+
+/**
+ * Question Bank stores one picture per question and one per option. When a question
+ * has several figures/tables, or an option several pictures, combine them into one
+ * image laid out like the page; the combined image is what gets stored.
+ */
+async function combineMultiImageFigures(
+  questions: MistralExtractedQuestion[],
+  positions: Map<string, FigurePosition>,
+): Promise<MistralExtractedQuestion[]> {
+  const out: MistralExtractedQuestion[] = [];
+  for (const question of questions) {
+    let images = [...(question.question_images ?? [])] as InternalQuestionImage[];
+    const byId = new Map(images.map((img) => [img.image_id, img]));
+    const part = (id: string): ComposePart | null => {
+      const img = byId.get(id);
+      if (!img?.image_base64) return null;
+      const pos = positions.get(id);
+      return { dataUri: img.image_base64, page: pos?.page ?? img.page_index ?? null, box: pos?.box ?? null };
+    };
+    const pageOf = (ids: string[]) => {
+      const first = ids.map((id) => positions.get(id)?.page ?? byId.get(id)?.page_index).find((v) => v != null);
+      return first ?? null;
+    };
+
+    const options = await Promise.all(
+      (question.options ?? []).map(async (opt) => {
+        const ids = opt.image_ids ?? [];
+        if (ids.length < 2) return opt;
+        const parts = ids.map(part).filter((x): x is ComposePart => x != null);
+        if (parts.length < 2) return opt;
+        const combined = await composeFiguresDataUri(parts);
+        if (!combined) return opt;
+        const id = `q${question.number}-opt-${cleanOptionLabel(opt.label) || 'x'}-combined.jpeg`;
+        images.push({
+          image_id: id,
+          page_index: pageOf(ids),
+          image_type: 'choice_option',
+          short_description: 'صور الاختيار مجمّعة',
+          image_base64: combined,
+        });
+        return { ...opt, image_id: id, image_ids: ids };
+      }),
+    );
+
+    const optionIds = optionImageIds({ ...question, options });
+    const stem = images.filter(
+      (img) => !optionIds.has(img.image_id) && !isChoiceOptionImage(img) && img.image_base64,
+    );
+    if (stem.length >= 2) {
+      const parts = stem.map((img) => part(img.image_id)).filter((x): x is ComposePart => x != null);
+      const combined = parts.length >= 2 ? await composeFiguresDataUri(parts) : null;
+      if (combined) {
+        const stemIds = new Set(stem.map((img) => img.image_id));
+        const hasTable = stem.some((img) => (img.image_type || '').toLowerCase().includes('table'));
+        images = [
+          {
+            image_id: `q${question.number}-figures.jpeg`,
+            page_index: pageOf(stem.map((img) => img.image_id)),
+            image_type: hasTable && stem.every((img) => (img.image_type || '').includes('table')) ? 'table' : 'question_figure',
+            short_description: stem.map((img) => img.short_description).filter(Boolean).join(' + ') || 'أشكال السؤال',
+            image_base64: combined,
+          },
+          ...images.filter((img) => !stemIds.has(img.image_id)),
+        ];
+      }
+    }
+
+    out.push({ ...question, options, question_images: images });
+  }
+  return out;
 }
 
 function collectQuestionImages(questions: MistralExtractedQuestion[]): MistralQuestionImage[] {
@@ -1782,22 +2086,22 @@ function normalizeLooseQuestion(
         : null;
 
   const rawOptions = Array.isArray(q.options) ? q.options : [];
-  const options = rawOptions.map((opt, i) => {
+  const options = rawOptions.map((opt) => {
     if (!opt || typeof opt !== 'object') {
-      return { label: String(i + 1), text: String(opt ?? '') };
+      return { label: '', text: String(opt ?? '') } as { label: string; text: string; image_id?: string };
     }
     const o = opt as Record<string, unknown>;
-    const rawLabel = String(o.label ?? o.id ?? '').trim();
-    const label =
-      LATIN_TO_AR_OPTION[rawLabel] ||
-      LATIN_TO_AR_OPTION[rawLabel.toLowerCase()] ||
-      rawLabel ||
-      ARABIC_OPTION_LABELS[i] ||
-      String(i + 1);
+    // Keep the printed label style (1/2/3, a/b/c, أ/ب/ج); only missing labels get a default.
+    const label = cleanOptionLabel(o.label ?? o.id ?? '');
+    const imageIds = (Array.isArray(o.image_ids) ? o.image_ids : [])
+      .filter((id): id is string => typeof id === 'string' && Boolean(id.trim()))
+      .map((id) => id.trim());
+    const imageId = typeof o.image_id === 'string' && o.image_id.trim() ? o.image_id.trim() : imageIds[0];
     return {
       label,
       text: String(o.text ?? '').trim(),
-      ...(typeof o.image_id === 'string' ? { image_id: o.image_id.trim() } : {}),
+      ...(imageId ? { image_id: imageId } : {}),
+      ...(imageIds.length > 1 ? { image_ids: imageIds } : {}),
     };
   });
 
@@ -1858,8 +2162,27 @@ function normalizeLooseQuestion(
     score,
     options: resolvedOptions,
     question_images: questionImages,
+    // One empty block/verse must not fail the schema check for the whole document.
+    display_blocks: Array.isArray(q.display_blocks)
+      ? q.display_blocks.filter(
+          (b) =>
+            b &&
+            typeof b === 'object' &&
+            typeof (b as { text?: unknown }).text === 'string' &&
+            (b as { text: string }).text.trim() &&
+            ['intro', 'stimulus', 'prompt'].includes(String((b as { role?: unknown }).role)),
+        )
+      : q.display_blocks,
     poetry: q.poetry ?? false,
-    verses: Array.isArray(q.verses) ? q.verses : [],
+    verses: Array.isArray(q.verses)
+      ? q.verses.filter(
+          (v) =>
+            v &&
+            typeof v === 'object' &&
+            String((v as { firstHemistich?: unknown }).firstHemistich ?? '').trim() &&
+            String((v as { secondHemistich?: unknown }).secondHemistich ?? '').trim(),
+        )
+      : [],
   };
 }
 
@@ -2024,8 +2347,12 @@ async function parseQuestionsWithChat(
   }
 
   const json = (await response.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
+    choices?: Array<{ message?: { content?: string }; finish_reason?: string }>;
   };
+  if (json.choices?.[0]?.finish_reason === 'length') {
+    // The JSON was cut at the output-token limit; the caller retries with fewer pages.
+    throw new HttpError(502, CHAT_OUTPUT_TRUNCATED);
+  }
   const content = json.choices?.[0]?.message?.content;
   if (!content) {
     throw new HttpError(
@@ -2058,10 +2385,14 @@ async function parseQuestionsWithChat(
     dedupeByNumber(validated.questions),
     contentMode,
   );
-  const repairedQuestions = repairSparseTextOptions(folded.questions, documentText);
+  const repairedQuestions = repairSparseTextOptions(folded.questions, documentText, {
+    repairOptions: !hasPageImages,
+  });
   let sanitizedQuestions = repairedQuestions.map((q, _i, arr) => sanitizeMcqOptions(q, arr));
   // بعد حذف الاختيارات الملوّثة: أعد المحاولة لاستكمال أ–د من الـ slice فقط
-  sanitizedQuestions = repairSparseTextOptions(sanitizedQuestions, documentText).map((q, _i, arr) =>
+  sanitizedQuestions = repairSparseTextOptions(sanitizedQuestions, documentText, {
+    repairOptions: !hasPageImages,
+  }).map((q, _i, arr) =>
     sanitizeMcqOptions(q, arr),
   );
   return {
@@ -2081,56 +2412,42 @@ function readUploadedFileBuffer(file: Express.Multer.File): Buffer | null {
 }
 
 /**
- * Page rasters used to crop OCR tables into question_images.
- * Keys = OCR page.index values.
+ * High-resolution page rasters for figure crops, keyed by OCR page.index.
+ * PDF: pages that have OCR images/tables, plus scanned pages (no text layer) where
+ * OCR may have missed figures. Images: every uploaded photo.
  */
-async function collectPageRasterBuffers(
+async function collectPageRasters(
   files: Express.Multer.File[],
   ocr: MistralOcrResult,
-): Promise<Map<number, Buffer>> {
-  const map = new Map<number, Buffer>();
-  const needed = ocr.pages.filter((page) => (page.tables?.length ?? 0) > 0).map((page) => page.index);
-  if (needed.length === 0 || files.length === 0) return map;
+): Promise<Map<number, PageRaster>> {
+  const map = new Map<number, PageRaster>();
+  if (files.length === 0) return map;
 
   const primary = files[0];
-  const primaryMime = MistralOcrService.resolveSupportedMime(primary);
-
-  if (files.length === 1 && primaryMime.includes('pdf')) {
-    const pdfPath = primary.path;
-    if (!pdfPath || !fs.existsSync(pdfPath)) return map;
-    try {
-      // eslint-disable-next-line @typescript-eslint/ban-ts-comment
-      // @ts-ignore — pdf-to-img has no bundled types in this project
-      const pdfModule = await import('pdf-to-img');
-      const doc = await pdfModule.pdf(pdfPath, { scale: 2 });
-      const buffers: Buffer[] = [];
-      for await (const image of doc) {
-        buffers.push(image as Buffer);
-      }
-      for (const pageIndex of needed) {
-        if (buffers[pageIndex]) map.set(pageIndex, buffers[pageIndex]);
-      }
-    } catch (error: any) {
-      logger.warn('Failed to rasterize PDF for table crops:', error?.message || error);
+  if (files.length === 1 && MistralOcrService.resolveSupportedMime(primary).includes('pdf')) {
+    const pdf = readUploadedFileBuffer(primary);
+    if (!pdf) return map;
+    const allPages = ocr.pages.map((page) => page.index);
+    const withFigures = ocr.pages
+      .filter((page) => page.images.length > 0 || (page.tables?.length ?? 0) > 0)
+      .map((page) => page.index);
+    const scanned = await pdfPagesWithoutText(pdf, allPages);
+    const rendered = await renderPdfPages(pdf, [...new Set([...withFigures, ...scanned])]);
+    for (const [index, raster] of rendered) {
+      map.set(index, { ...raster, scanned: raster.scanned || scanned.has(index) });
     }
     return map;
   }
 
-  if (files.length === 1) {
-    const buffer = readUploadedFileBuffer(primary);
-    if (!buffer) return map;
-    for (const pageIndex of needed) {
-      map.set(pageIndex, buffer);
-    }
-    return map;
+  // One page per image (multi-image uploads use sequential page indices 0..n-1).
+  for (let i = 0; i < files.length; i++) {
+    const page = ocr.pages.find((p) => p.index === i) ?? (files.length === 1 ? ocr.pages[0] : undefined);
+    if (!page) continue;
+    const buffer = readUploadedFileBuffer(files[i]);
+    if (!buffer) continue;
+    const raster = await imageRaster(buffer, page.dimensions);
+    if (raster) map.set(page.index, raster);
   }
-
-  // Multi-image merge uses sequential page indices 0..n-1
-  files.forEach((file, fileIndex) => {
-    if (!needed.includes(fileIndex)) return;
-    const buffer = readUploadedFileBuffer(file);
-    if (buffer) map.set(fileIndex, buffer);
-  });
   return map;
 }
 
@@ -2155,13 +2472,18 @@ function collectVisionPagesFromFiles(files: Express.Multer.File[]): VisionPageIm
   return out;
 }
 
-/** Soft limits so huge PDFs don't blow the chat context window. */
-const CHAT_BATCH_MAX_PAGES = 15;
+/** Soft limits so huge PDFs don't blow the chat context window or the output limit. */
+const CHAT_BATCH_MAX_PAGES = 8;
+const CHAT_OUTPUT_TRUNCATED = 'CHAT_OUTPUT_TRUNCATED';
 const CHAT_BATCH_MAX_PAGES_WITH_VISION = 6;
 const CHAT_BATCH_MAX_CHARS = 90_000;
 
-function chunkOcrPagesForChat(ocr: MistralOcrResult, hasPageImages = false): MistralOcrResult[] {
-  const maxPages = hasPageImages ? CHAT_BATCH_MAX_PAGES_WITH_VISION : CHAT_BATCH_MAX_PAGES;
+function chunkOcrPagesForChat(ocr: MistralOcrResult, imagesPerPage = 0): MistralOcrResult[] {
+  // Vision requests carry at most CHAT_BATCH_MAX_PAGES_WITH_VISION images.
+  const maxPages =
+    imagesPerPage > 0
+      ? Math.max(1, Math.floor(CHAT_BATCH_MAX_PAGES_WITH_VISION / imagesPerPage))
+      : CHAT_BATCH_MAX_PAGES;
   if (ocr.pages.length <= maxPages) {
     const chars = buildDocumentContext(ocr).length;
     if (chars <= CHAT_BATCH_MAX_CHARS) return [ocr];
@@ -2236,49 +2558,83 @@ async function parseQuestionsWithChatBatched(
   notes?: string;
   chatModel: string;
 }> {
-  const batches = chunkOcrPagesForChat(ocr, pageImages.length > 0);
+  const imagesPerPage = pageImages.reduce((max, image, _i, all) => {
+    const count = all.filter((other) => other.pageIndex === image.pageIndex).length;
+    return Math.max(max, count);
+  }, 0);
+  const batches = chunkOcrPagesForChat(ocr, imagesPerPage);
   const imagesForBatch = (batch: MistralOcrResult) => {
     const indexes = new Set(batch.pages.map((page) => page.index));
     return pageImages.filter((image) => indexes.has(image.pageIndex)).slice(0, 6);
   };
+  const sliceBatch = (batch: MistralOcrResult, pages: MistralOcrResult['pages']): MistralOcrResult => ({
+    ...batch,
+    pages,
+    page_count: pages.length,
+    text: pages.map((p) => p.markdown.trim()).filter(Boolean).join('\n\n---\n\n'),
+  });
 
-  if (batches.length === 1) {
-    return parseQuestionsWithChat(
-      buildDocumentContext(batches[0]),
-      ocr.filename,
-      inferCorrectAnswer,
-      chatModelOverride,
-      imagesForBatch(batches[0]),
-      subject,
-      contentMode,
-    );
-  }
+  type ChatResult = Awaited<ReturnType<typeof parseQuestionsWithChat>>;
+  // A batch whose answer hits the output limit is split in half and retried.
+  const runBatch = async (batch: MistralOcrResult, label: string): Promise<ChatResult[]> => {
+    try {
+      return [
+        await parseQuestionsWithChat(
+          buildDocumentContext(batch),
+          label,
+          inferCorrectAnswer,
+          chatModelOverride,
+          imagesForBatch(batch),
+          subject,
+          contentMode,
+        ),
+      ];
+    } catch (error) {
+      if (!(error instanceof HttpError) || error.message !== CHAT_OUTPUT_TRUNCATED) throw error;
+      if (batch.pages.length < 2) {
+        throw new HttpError(502, 'الصفحة فيها أسئلة أكثر من حد رد النموذج — جرّب نطاق صفحات أصغر أو صورًا منفصلة');
+      }
+      const mid = Math.ceil(batch.pages.length / 2);
+      logger.warn({ pages: batch.pages.length }, 'question extraction output truncated — splitting batch');
+      return [
+        ...(await runBatch(sliceBatch(batch, batch.pages.slice(0, mid)), `${label} [a]`)),
+        ...(await runBatch(sliceBatch(batch, batch.pages.slice(mid)), `${label} [b]`)),
+      ];
+    }
+  };
+
+  // Two batches at a time; results keep page order.
+  const perBatch: ChatResult[][] = new Array(batches.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < batches.length) {
+      const i = next++;
+      if (!buildDocumentContext(batches[i]).trim()) {
+        perBatch[i] = [];
+        continue;
+      }
+      const label =
+        batches.length === 1 ? ocr.filename : `${ocr.filename} [pages-batch ${i + 1}/${batches.length}]`;
+      perBatch[i] = await runBatch(batches[i], label);
+    }
+  };
+  await Promise.all([worker(), worker()]);
+  const results = perBatch.flat();
+
+  if (results.length === 1) return results[0];
 
   const allPassages: MistralExtractedPassage[] = [];
   const allQuestions: MistralExtractedQuestion[] = [];
   const notesParts: string[] = [];
   let chatModel = '';
 
-  for (let i = 0; i < batches.length; i++) {
-    const batch = batches[i];
-    const context = buildDocumentContext(batch);
-    if (!context.trim()) continue;
-
-    const result = await parseQuestionsWithChat(
-      context,
-      `${ocr.filename} [pages-batch ${i + 1}/${batches.length}]`,
-      inferCorrectAnswer,
-      chatModelOverride,
-      imagesForBatch(batch),
-      subject,
-      contentMode,
-    );
+  results.forEach((result, i) => {
     chatModel = result.chatModel;
     const remapped = prefixPassageIds(result.passages, result.questions, `b${i + 1}_`);
     allPassages.push(...remapped.passages);
     allQuestions.push(...remapped.questions);
     if (result.notes?.trim()) notesParts.push(result.notes.trim());
-  }
+  });
 
   if (allQuestions.length === 0 && allPassages.length === 0) {
     throw new HttpError(400, 'لم يُستخرج أي أسئلة من الملف');
@@ -2359,10 +2715,19 @@ export class MistralQuestionExtractionService {
         ? await MistralOcrService.extractTextFromFile(files[0], ocrOptions)
         : await MistralOcrService.extractTextFromFiles(files, ocrOptions);
 
+    // Vision input: marked page previews (figure ids drawn on the page) when figures
+    // are cropped; otherwise the raw photos as before.
+    let pageImages = collectVisionPagesFromFiles(files);
     if (includeQuestionImages) {
-      const pageBuffers = await collectPageRasterBuffers(files, ocr);
-      if (pageBuffers.size > 0) {
-        ocr = await MistralOcrService.materializeTablesAsImages(ocr, pageBuffers);
+      const rasters = await collectPageRasters(files, ocr);
+      if (rasters.size > 0) {
+        const refined = await refineOcrFigures(ocr, rasters);
+        ocr = refined.ocr;
+        const previewPages = new Set(refined.previews.map((preview) => preview.pageIndex));
+        pageImages = [
+          ...refined.previews,
+          ...pageImages.filter((image) => !previewPages.has(image.pageIndex)),
+        ].sort((a, b) => a.pageIndex - b.pageIndex);
       }
     }
 
@@ -2376,7 +2741,7 @@ export class MistralQuestionExtractionService {
         filename: f.originalname || f.filename,
         mime_type: MistralOcrService.resolveSupportedMime(f),
       })),
-      pageImages: collectVisionPagesFromFiles(files),
+      pageImages,
       pageRange:
         pages && pages.length > 0
           ? {
@@ -2416,7 +2781,11 @@ export class MistralQuestionExtractionService {
       opts.subject,
       contentMode,
     );
-    let questionsWithPassages = fillMissingPassageIds(questions, passages);
+    const positions = collectFigurePositions(ocr);
+    let questionsWithPassages = fillMissingPassageIds(
+      canonicalizeImageIds(questions, extractedImages),
+      passages,
+    );
     if (contentMode === 'general') {
       questionsWithPassages = questionsWithPassages.map((q) => ({ ...q, passage_id: null }));
     }
@@ -2439,14 +2808,27 @@ export class MistralQuestionExtractionService {
           ),
           extractedImages,
           documentContext,
+          positions,
         )
       : questionsWithPassages.map((q) => ({ ...q, question_images: [] }));
 
-    let questionsWithImages = relocateMisplacedFigures(
-      attachedQuestions.map((q, _i, arr) => sanitizeMcqOptions(q, arr)),
+    const sanitized = retypeOrphanChoiceImages(
+      bindFigureReferenceOptions(
+        fixUnprintedDigitLabels(
+          attachedQuestions.map((q, _i, arr) => sanitizeMcqOptions(q, arr)),
+          documentContext,
+        ),
+        positions,
+      ),
     );
+    // With page images the model matched figures by sight (marked previews); the text
+    // heuristic that moves figures between questions would only undo that.
+    let questionsWithImages = (opts.pageImages?.length ?? 0) > 0
+      ? sanitized
+      : relocateMisplacedFigures(sanitized);
     let imageUploadWarnings: string[] = [];
     if (opts.includeQuestionImages) {
+      questionsWithImages = await combineMultiImageFigures(questionsWithImages, positions);
       const uploadResult = await uploadQuestionImagesToCloudinary(questionsWithImages);
       questionsWithImages = hydrateOptionImageUrls(uploadResult.questions);
       imageUploadWarnings = uploadResult.warnings;

@@ -66,6 +66,13 @@ function resolveImageUrlById(
   return found?.image_url || null;
 }
 
+/** Picture of option `index`: its own (combined) image_url, else the OCR image by id. */
+function optionImageUrl(question: MistralExtractedQuestion, index: number): string | null {
+  const opt = question.options?.[index];
+  if (!opt) return null;
+  return opt.image_url || resolveImageUrlById(question, opt.image_id);
+}
+
 /**
  * فصل صورة السؤال (stem) عن صور الاختيارات.
  * الأولوية: options[].image_id → ثم image_type=choice_option → ثم باقي الصور كاختيارات.
@@ -76,8 +83,8 @@ function splitStemAndOptionImages(question: MistralExtractedQuestion): {
 } {
   const images = (question.question_images || []).filter((img) => img.image_url);
   const optionUrlsFromOptions: string[] = [];
-  for (const opt of question.options || []) {
-    const url = resolveImageUrlById(question, opt.image_id);
+  for (let i = 0; i < (question.options || []).length; i++) {
+    const url = optionImageUrl(question, i);
     if (url) optionUrlsFromOptions.push(url);
   }
 
@@ -129,7 +136,13 @@ function classifyImportKind(question: MistralExtractedQuestion): ImportKind {
   const optionImageIds = (question.options || []).filter((o) => o.image_id?.trim()).length;
   const textOptions = (question.options || []).filter((o) => (o.text || '').trim().length > 0);
 
-  if (optionImageIds >= 4 || optionUrls.length >= 4) {
+  // Every option is a picture (2–5 options), or the legacy «4+ choice images» layout.
+  const allOptionsArePictures =
+    question.options.length >= MIN_MCQ_OPTIONS &&
+    question.options.length <= MAX_MCQ_OPTIONS &&
+    question.options.every((_, i) => Boolean(optionImageUrl(question, i))) &&
+    textOptions.length === 0;
+  if (allOptionsArePictures || optionImageIds >= 4 || optionUrls.length >= 4) {
     return 'image_choices';
   }
 
@@ -363,11 +376,11 @@ export class QuestionExtractionImportService {
           continue;
         }
 
-        if (kind === 'image_choices' && optionUrls.length < 4) {
+        if (kind === 'image_choices' && optionUrls.length < MIN_MCQ_OPTIONS) {
           skipped.push({
             index,
             source_number: question.source_number,
-            reason: 'image_choices requires at least 4 option images',
+            reason: `image_choices requires at least ${MIN_MCQ_OPTIONS} option images`,
           });
           continue;
         }
@@ -382,7 +395,7 @@ export class QuestionExtractionImportService {
 
         const explanation = question.correct_answer?.trim() || null;
         const optionCountForAnswer =
-          kind === 'image_choices' ? Math.min(4, optionUrls.length) : question.options.length;
+          kind === 'image_choices' ? Math.min(MAX_MCQ_OPTIONS, optionUrls.length) : question.options.length;
 
         const questionResult = await client.query(
           `INSERT INTO questions_v2 (
@@ -406,7 +419,7 @@ export class QuestionExtractionImportService {
         const questionId = questionResult.rows[0].id;
 
         if (kind === 'image_choices') {
-          for (let optionIndex = 0; optionIndex < 4; optionIndex++) {
+          for (let optionIndex = 0; optionIndex < Math.min(MAX_MCQ_OPTIONS, optionUrls.length); optionIndex++) {
             await client.query(
               `INSERT INTO question_options (question_id, option_index, option_type, image_url)
                VALUES ($1, $2, 'image', $3)`,
@@ -440,10 +453,13 @@ export class QuestionExtractionImportService {
               : placeholderOptions(question.correct_answer);
 
           for (let optionIndex = 0; optionIndex < optionTexts.length; optionIndex++) {
+            // Mixed options: an option that has a picture is stored as an image row
+            // (its text is kept alongside).
+            const imageUrl = kind === 'text_mcq' ? optionImageUrl(question, optionIndex) : null;
             await client.query(
-              `INSERT INTO question_options (question_id, option_index, option_type, text_content)
-               VALUES ($1, $2, 'text', $3)`,
-              [questionId, optionIndex, optionTexts[optionIndex]],
+              `INSERT INTO question_options (question_id, option_index, option_type, text_content, image_url)
+               VALUES ($1, $2, $3, $4, $5)`,
+              [questionId, optionIndex, imageUrl ? 'image' : 'text', optionTexts[optionIndex], imageUrl],
             );
           }
 

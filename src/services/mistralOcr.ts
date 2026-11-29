@@ -2,7 +2,6 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { assertMistralConfigured, getMistralConfig } from '../config/mistral';
 import { HttpError } from '../utils';
-import { cropPageRegionToJpegDataUri } from './ocrTableCrop';
 
 const PDF_MIMES = new Set(['application/pdf']);
 const IMAGE_MIMES = new Set([
@@ -47,6 +46,15 @@ export type MistralOcrImage = {
   bottom_right_y?: number;
   image_base64?: string;
   annotation?: MistralOcrImageAnnotation | null;
+  /** Box OCR returned, before the crop was grown to include labels. */
+  ocr_box?: {
+    top_left_x?: number;
+    top_left_y?: number;
+    bottom_right_x?: number;
+    bottom_right_y?: number;
+  };
+  /** 'table' = cropped from an OCR table, 'layout' = found on the page raster. */
+  detected_by?: 'table' | 'layout';
 };
 
 export type MistralOcrTable = {
@@ -392,13 +400,16 @@ function normalizePages(rawPages: MistralOcrApiResponse['pages']): MistralOcrPag
   });
 }
 
+/** True when the batch is the entire document, so the original file can be sent as is. */
 function isFullDocumentSingleBatch(
   targetPages: number[],
   batch: number[],
   maxPages: number,
+  documentPageCount: number,
 ): boolean {
   return (
     batch.length === targetPages.length &&
+    targetPages.length === documentPageCount &&
     targetPages.length <= maxPages &&
     targetPages.every((p, i) => p === i)
   );
@@ -535,10 +546,13 @@ export class MistralOcrService {
       };
     }
 
-    let targetPages = options.pages;
+    const documentPageCount = await getPdfPageCount(buffer);
+    let targetPages = options.pages?.filter((p) => p >= 0 && p < documentPageCount);
+    if (options.pages?.length && !targetPages?.length) {
+      throw new HttpError(400, 'نطاق الصفحات خارج حدود الملف');
+    }
     if (!targetPages?.length) {
-      const pageCount = await getPdfPageCount(buffer);
-      targetPages = Array.from({ length: pageCount }, (_, i) => i);
+      targetPages = Array.from({ length: documentPageCount }, (_, i) => i);
     }
 
     const batches = chunkPages(targetPages, maxPagesPerOcrRequest);
@@ -547,7 +561,12 @@ export class MistralOcrService {
     let lastUsage: MistralOcrApiResponse['usage_info'];
 
     for (const batch of batches) {
-      const sliceBuffer = isFullDocumentSingleBatch(targetPages, batch, maxPagesPerOcrRequest)
+      const sliceBuffer = isFullDocumentSingleBatch(
+        targetPages,
+        batch,
+        maxPagesPerOcrRequest,
+        documentPageCount,
+      )
         ? buffer
         : await slicePdfBuffer(buffer, batch);
 
@@ -701,72 +720,5 @@ export class MistralOcrService {
       : results[0].document_type;
 
     return this.mergeOcrResults(results, { document_type: documentType });
-  }
-
-  /**
-   * Crop OCR tables (using block bboxes) from page rasters and append them
-   * to page.images so the question-extraction pipeline can attach them as
-   * question_images (image_type = table).
-   */
-  static async materializeTablesAsImages(
-    ocr: MistralOcrResult,
-    pageBuffers: Map<number, Buffer>,
-  ): Promise<MistralOcrResult> {
-    for (const page of ocr.pages) {
-      if (!page.tables?.length) continue;
-      const pageBuffer = pageBuffers.get(page.index);
-      if (!pageBuffer) continue;
-
-      const existingIds = new Set(page.images.map((image) => image.id));
-
-      for (const table of page.tables) {
-        if (existingIds.has(table.id)) continue;
-        if (
-          table.top_left_x == null ||
-          table.top_left_y == null ||
-          table.bottom_right_x == null ||
-          table.bottom_right_y == null
-        ) {
-          continue;
-        }
-
-        try {
-          const imageBase64 = await cropPageRegionToJpegDataUri(
-            pageBuffer,
-            {
-              top_left_x: table.top_left_x,
-              top_left_y: table.top_left_y,
-              bottom_right_x: table.bottom_right_x,
-              bottom_right_y: table.bottom_right_y,
-            },
-            page.dimensions,
-          );
-          if (!imageBase64) continue;
-
-          page.images.push({
-            id: table.id,
-            page_index: page.index,
-            top_left_x: table.top_left_x,
-            top_left_y: table.top_left_y,
-            bottom_right_x: table.bottom_right_x,
-            bottom_right_y: table.bottom_right_y,
-            image_base64: imageBase64,
-            annotation: {
-              image_type: 'table',
-              short_description: 'جدول من صفحة السؤال',
-              summary: table.content?.slice(0, 500) || 'جدول مرتبط بالسؤال',
-              educational_relevance: 'بيانات الجدول لازمة لحل السؤال أو لاختياراته',
-              contains_text: true,
-              extracted_text: table.content || null,
-            },
-          });
-          existingIds.add(table.id);
-        } catch {
-          // Keep extraction going if a single crop fails
-        }
-      }
-    }
-
-    return ocr;
   }
 }

@@ -13,8 +13,12 @@ export const MistralExtractedOptionSchema = z.object({
   text: z.string().default(''),
   /** معرف صورة الاختيار من OCR (لأسئلة image_choices) */
   image_id: z.string().optional(),
+  /** كل صور الاختيار بالترتيب عندما يكون له أكثر من صورة (image_id = الأولى) */
+  image_ids: z.array(z.string()).optional(),
   /** رابط الصورة بعد الرفع — يُعبَّأ في الباكند من question_images */
   image_url: z.string().url().optional(),
+  /** روابط صور الاختيار منفردة عند تعددها؛ image_url عندها = صورة مجمّعة لكل الصور */
+  image_urls: z.array(z.string().url()).optional(),
 });
 
 /** يقبل object كامل أو string (image_id فقط) لأن بعض نماذج Chat تُرجع IDs كنصوص. */

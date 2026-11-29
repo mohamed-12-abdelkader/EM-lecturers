@@ -247,7 +247,33 @@ curl -X POST "http://localhost:8000/api/ocr/extract-questions" \
 
 - `options` are either empty or contain **2–5** choices (e.g. 3 or 5 in English exams).
 - If OCR returns incomplete option text, the API normalizes `null` option text to an empty string.
-- If `include_question_images=true`, linked images may include `image_url` after upload to Bunny CDN.
+- If `include_question_images=true`, linked images include `image_url` after upload (local `/cdn/...`).
+
+### Option labels and order
+
+- `options[].label` is the label **as printed**: `أ ب ج د هـ`, `1 2 3 4`, `a b c d`, `A B C D` or `i ii iii`.
+  Only cosmetic noise is removed (`(أ)` → `أ`, `جـ` → `ج`, `١` → `1`). Labels are never converted to another style.
+- `options` are ordered by label sequence (أ→د, 1→4, a→d), not by position on the page. When labels are mixed
+  or repeated, the order the model read is kept. `correct_answer_index` always follows its option.
+- Photographed books often print أ/ب/ج/د inside coloured badges that OCR turns into bullets; when the model
+  falls back to `1–4` there and no printed number markers exist in the OCR text, the labels become `أ–د`.
+
+### Images: crops, option images, several images
+
+- Figures and tables are cropped from a 200 DPI render of the page (MuPDF for PDFs, the original photo for
+  images), not from OCR's own small crops. Each OCR box grows over adjacent ink so labels next to a figure
+  (axis titles, `(أ)`, `غدة A`) and cut-off parts are kept; growth stops at frame lines, other figures and
+  question/option text.
+- On photographed/scanned pages, figures OCR missed are detected on the page and added (`p<page>-fig-<n>.jpeg`).
+- The vision model receives each page with every figure framed and tagged with its `image_id` (and, for
+  photos/scans, the clean page too), so it attaches figures to questions/options by position on the page.
+- Image option: `options[].image_id` (+ `image_url` after upload). An option with **several pictures** also has
+  `image_ids` / `image_urls` (each picture) and its `image_id` / `image_url` point to one combined picture.
+- A question with **several figures/tables** gets one combined image (`q<n>-figures.jpeg`, laid out like the
+  page) as its `question_images[0]`, because the question bank stores one image per question.
+- Options that only name a labelled figure («الشكل (أ)») get that figure as their image.
+- Import (`import-question-bank-v2`) stores 2–5 image options; in a text question an option that has a
+  picture is stored as an image row that keeps its text.
 
 ---
 
