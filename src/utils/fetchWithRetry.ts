@@ -12,14 +12,23 @@ export function isTransientStatus(status: number): boolean {
 export async function fetchWithRetry(
   url: string,
   init: RequestInit,
-  opts: { retries?: number; label?: string; delaysMs?: number[] } = {},
+  opts: { retries?: number; label?: string; delaysMs?: number[]; timeoutMs?: number } = {},
 ): Promise<Response> {
   const retries = opts.retries ?? 2;
   const delays = opts.delaysMs ?? [2000, 6000, 12000];
   let lastError: unknown;
   for (let attempt = 0; attempt <= retries; attempt++) {
+    const started = Date.now();
     try {
-      const response = await fetch(url, init);
+      // A provider call that hangs (gateway 520 after minutes) must not block the request.
+      const response = await fetch(
+        url,
+        opts.timeoutMs ? { ...init, signal: AbortSignal.timeout(opts.timeoutMs) } : init,
+      );
+      const took = Date.now() - started;
+      if (took > 20000) {
+        logger.warn({ label: opts.label, status: response.status, ms: took }, 'slow provider call');
+      }
       if (!isTransientStatus(response.status) || attempt === retries) return response;
       const retryAfter = Number(response.headers.get('retry-after'));
       const wait =

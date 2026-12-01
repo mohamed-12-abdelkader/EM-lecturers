@@ -486,7 +486,7 @@ export class MistralOcrService {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(body),
-    }, { label: 'mistral-ocr' });
+    }, { label: 'mistral-ocr', timeoutMs: 180000 });
 
     if (!response.ok) {
       const errBody = await response.text();

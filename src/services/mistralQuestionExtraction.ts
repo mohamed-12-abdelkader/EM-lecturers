@@ -2569,7 +2569,7 @@ async function parseQuestionsWithChat(
           { role: 'user', content },
         ],
       }),
-    }, { label: deepseek ? 'deepseek-chat' : 'mistral-chat' });
+    }, { label: deepseek ? 'deepseek-chat' : 'mistral-chat', timeoutMs: 180000 });
     return response;
   };
 

@@ -273,7 +273,28 @@ type RegionRead = {
   images: Map<string, Box>;
 };
 
-async function ocrImage(jpeg: Buffer): Promise<RegionRead | null> {
+/** Close-up reads fire many small OCR calls: at most a few at once (provider rate limit). */
+const MAX_REGION_CALLS = 6;
+let activeRegionCalls = 0;
+const regionQueue: Array<() => void> = [];
+async function withRegionSlot<T>(run: () => Promise<T>): Promise<T> {
+  if (activeRegionCalls >= MAX_REGION_CALLS) {
+    await new Promise<void>((resolve) => regionQueue.push(resolve));
+  }
+  activeRegionCalls++;
+  try {
+    return await run();
+  } finally {
+    activeRegionCalls--;
+    regionQueue.shift()?.();
+  }
+}
+
+function ocrImage(jpeg: Buffer): Promise<RegionRead | null> {
+  return withRegionSlot(() => ocrImageNow(jpeg));
+}
+
+async function ocrImageNow(jpeg: Buffer): Promise<RegionRead | null> {
   const { apiKey, apiBaseUrl, ocrModel } = getMistralConfig();
   if (!apiKey) return null;
   const response = await fetchWithRetry(
@@ -289,7 +310,8 @@ async function ocrImage(jpeg: Buffer): Promise<RegionRead | null> {
         },
       }),
     },
-    { label: 'option-region-ocr' },
+    // Optional close-up check: give up fast, the earlier read stays.
+    { label: 'option-region-ocr', timeoutMs: 30000, retries: 1 },
   );
   if (!response.ok) return null;
   const json = (await response.json()) as {

@@ -58,7 +58,8 @@ export async function readPrintedNumbers(
           ],
         }),
       },
-      { label: 'printed-numbers' },
+      // Runs next to the main call; never worth waiting longer than it.
+      { label: 'printed-numbers', timeoutMs: 45000, retries: 1 },
     );
     if (!response.ok) return [];
     const json = (await response.json()) as { choices?: Array<{ message?: { content?: string } }> };
