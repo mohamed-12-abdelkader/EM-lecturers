@@ -819,6 +819,46 @@ function escapeXml(s: string): string {
   return s.replace(/[<>&"']/g, (c) => `&#${c.charCodeAt(0)};`);
 }
 
+/**
+ * Overlapping horizontal strips of a page, enlarged so small print (option letters in
+ * circles, question-number badges, «(٢)ن») is legible to the vision model. Phone photos
+ * of a page are often only ~600–700 px wide; at that size such details are a few pixels.
+ */
+export async function pageStripsJpeg(
+  raster: Buffer,
+  opts: { targetWidth?: number; maxStrips?: number } = {},
+): Promise<Buffer[]> {
+  const meta = await sharp(raster).metadata();
+  const W = meta.width ?? 0;
+  const H = meta.height ?? 0;
+  if (!W || !H) return [];
+  const targetWidth = opts.targetWidth ?? 1500;
+  const maxStrips = opts.maxStrips ?? 4;
+  // Wide strips (~0.62 × width tall) with 20% overlap so no line is cut in every strip.
+  let bandH = Math.min(H, Math.round(W * 0.62));
+  let step = Math.round(bandH * 0.8);
+  const needed = H <= bandH ? 1 : Math.ceil((H - bandH) / step) + 1;
+  if (needed > maxStrips) {
+    bandH = Math.ceil(H / (maxStrips * 0.8 + 0.2));
+    step = Math.round(bandH * 0.8);
+  }
+  const scale = Math.min(3, Math.max(1, targetWidth / W));
+  const out: Buffer[] = [];
+  for (let top = 0; top < H && out.length < maxStrips; top += step) {
+    const h = Math.min(bandH, H - top);
+    out.push(
+      await sharp(raster)
+        .extract({ left: 0, top, width: W, height: h })
+        .resize({ width: Math.round(W * scale), kernel: 'lanczos3' })
+        .flatten({ background: '#ffffff' })
+        .jpeg({ quality: 88 })
+        .toBuffer(),
+    );
+    if (top + h >= H) break;
+  }
+  return out;
+}
+
 /** Page image for the vision model without marks (JPEG, longest side ≤ `maxSide`). */
 export async function pageImageJpeg(raster: Buffer, maxSide = 1600): Promise<Buffer> {
   return sharp(raster)

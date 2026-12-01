@@ -12,7 +12,7 @@ import {
   cropRasterToJpegDataUri,
   drawFigureMarks,
   expandBoxOverInk,
-  pageImageJpeg,
+  pageStripsJpeg,
   findUncoveredFigures,
   ocrBoxToWork,
   padIntoWhitespace,
@@ -26,8 +26,11 @@ export type MarkedPagePreview = {
   pageIndex: number;
   mime: string;
   base64: string;
-  /** 'clean' = page as is (photos/scans, for reading text); 'marked' = figure ids drawn. */
-  kind: 'clean' | 'marked';
+  /**
+   * 'strip' = enlarged horizontal strip of a photo/scan (top → bottom, for reading the
+   * small print); 'marked' = whole page with figure ids drawn.
+   */
+  kind: 'strip' | 'marked';
 };
 
 type Seed = {
@@ -80,6 +83,7 @@ export async function refineOcrFigures(
   for (const page of ocr.pages) {
     const raster = rasters.get(page.index);
     if (!raster) continue;
+    page.scanned = raster.scanned;
 
     try {
       const ink = await buildPageInk(raster.buffer);
@@ -205,17 +209,14 @@ export async function refineOcrFigures(
         }
       }
 
-      if (marks.length > 0) {
-        // Photos/scans: the model reads text from the clean page and ids from the marked one.
-        if (raster.scanned) {
-          const clean = await pageImageJpeg(raster.buffer);
-          previews.push({
-            pageIndex: page.index,
-            mime: 'image/jpeg',
-            base64: clean.toString('base64'),
-            kind: 'clean',
-          });
+      // Photos/scans: enlarged strips for reading (option letters in circles, number
+      // badges); the marked page for figure ids.
+      if (raster.scanned) {
+        for (const strip of await pageStripsJpeg(raster.buffer)) {
+          previews.push({ pageIndex: page.index, mime: 'image/jpeg', base64: strip.toString('base64'), kind: 'strip' });
         }
+      }
+      if (marks.length > 0) {
         const preview = await drawFigureMarks(
           raster.buffer,
           marks.map((m) => ({ id: m.id.replace(FIGURE_SUFFIX, ''), box: m.box })),

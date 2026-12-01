@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { assertMistralConfigured, getMistralConfig } from '../config/mistral';
 import { HttpError } from '../utils';
+import { fetchWithRetry } from '../utils/fetchWithRetry';
 
 const PDF_MIMES = new Set(['application/pdf']);
 const IMAGE_MIMES = new Set([
@@ -85,6 +86,8 @@ export type MistralOcrPage = {
   images: MistralOcrImage[];
   tables: MistralOcrTable[];
   blocks?: MistralOcrBlock[];
+  /** Photographed/scanned page (no PDF text layer); set when page rasters are built. */
+  scanned?: boolean;
   dimensions?: {
     dpi?: number;
     height?: number;
@@ -476,14 +479,14 @@ export class MistralOcrService {
       body.pages = options.pages;
     }
 
-    const response = await fetch(`${apiBaseUrl}/ocr`, {
+    const response = await fetchWithRetry(`${apiBaseUrl}/ocr`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(body),
-    });
+    }, { label: 'mistral-ocr' });
 
     if (!response.ok) {
       const errBody = await response.text();

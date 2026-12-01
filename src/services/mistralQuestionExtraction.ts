@@ -19,6 +19,15 @@ import { config, HttpError, logger, uploadBufferToCloudinary } from '../utils';
 import { isDeepSeekChatModel, resolveChatModel } from '../config/questionExtractionModels';
 import { expandMultiPartQuestions, foldSingletonPassages } from '../utils/expandMultiPartQuestions';
 import { MistralOcrService, parsePdfPageRange, type MistralOcrResult } from './mistralOcr';
+import { fetchWithRetry } from '../utils/fetchWithRetry';
+import {
+  applyPrintedOptionOrder,
+  normalizeForMatch,
+  optionSimilarity,
+  orderCaptionedImageOptions,
+} from './ocrOptionLayout';
+import { applyPrintedNumbers, readPrintedNumbers, type PrintedNumber } from './ocrQuestionNumbers';
+import { refineSymbolOptionsFromRegions } from './ocrOptionRegions';
 import {
   cleanOptionLabel,
   detectLabelScheme,
@@ -535,6 +544,19 @@ function inlineTables(page: MistralOcrResult['pages'][number]): string {
   return markdown;
 }
 
+/**
+ * On photographed pages OCR often misreads the number in a question's badge (e.g. «٤»
+ * for a cut «٢٥»). Replace the leading bare number of each line by «#؟» — the question
+ * still starts there, but its number is read from the enlarged page strips. Option labels
+ * such as «١)» are kept.
+ */
+function withoutGuessedQuestionNumbers(markdown: string): string {
+  return markdown.replace(
+    /^([ \t]*(?:#{1,3}[ \t]*)?)(?:\*\*)?[0-9٠-٩]{1,3}(?:\*\*)?[ \t]+(?=[^\s)）.\-:])/gm,
+    '$1#؟ ',
+  );
+}
+
 function buildDocumentContext(ocr: MistralOcrResult): string {
   return ocr.pages
     .map((page) => {
@@ -572,7 +594,7 @@ function buildDocumentContext(ocr: MistralOcrResult): string {
 
       return [
         `PAGE ${page.index}`,
-        inlineTables(page),
+        page.scanned ? withoutGuessedQuestionNumbers(inlineTables(page)) : inlineTables(page),
         imageContext ? `IMAGE_CONTEXT:\n${imageContext}` : null,
         tableContext ? `TABLE_CONTEXT:\n${tableContext}` : null,
       ]
@@ -1186,6 +1208,100 @@ function bindFigureReferenceOptions(
   });
 }
 
+/** Drops repeated questions first, so printed numbers are matched to one copy each. */
+function applyPrintedNumbersAfterDedupe(
+  questions: MistralExtractedQuestion[],
+  printed: PrintedNumber[],
+): MistralExtractedQuestion[] {
+  return applyPrintedNumbers(dropFragmentQuestions(dropDuplicateQuestions(questions)), printed);
+}
+
+/**
+ * A few words with no options and no picture are a line cut at the edge of a photo
+ * (the neighbour page), not a question.
+ */
+function dropFragmentQuestions(questions: MistralExtractedQuestion[]): MistralExtractedQuestion[] {
+  const kept = questions.filter((q) => {
+    if ((q.options ?? []).length > 0 || q.passage_id) return true;
+    const words = normalizeForMatch(q.prompt_text || q.question_text || '').split(' ').filter(Boolean);
+    if (words.length >= 4) return true;
+    logger.warn({ source_number: q.source_number }, 'dropping question fragment');
+    return false;
+  });
+  return kept.map((q, i) => ({ ...q, number: i + 1 }));
+}
+
+/**
+ * The model sometimes repeats a question (same text, nearly the same options) — e.g. from
+ * faint show-through of the back of the sheet. Keep the first one.
+ */
+function dropDuplicateQuestions(questions: MistralExtractedQuestion[]): MistralExtractedQuestion[] {
+  const kept: MistralExtractedQuestion[] = [];
+  for (const q of questions) {
+    const stem = q.prompt_text || q.question_text || '';
+    const opts = (q.options ?? []).map((o) => o.text ?? '').filter((t) => normalizeForMatch(t));
+    const dup = kept.find((k) => {
+      const stemScore = normalizeForMatch(stem)
+        ? optionSimilarity(k.prompt_text || k.question_text || '', stem)
+        : 0;
+      if (stemScore < 0.6) return false;
+      // Same text again without options: a repeat of the question above.
+      if (opts.length === 0 && (k.options ?? []).length > 0) return stemScore >= 0.85;
+      const other = (k.options ?? []).map((o) => o.text ?? '');
+      const same = opts.filter((o) => other.some((x) => optionSimilarity(o, x) >= 0.8)).length;
+      if (opts.length === 0) return false;
+      // All options the same: a reworded copy of the stem still is the same question.
+      if (same === opts.length && opts.length >= 3) return true;
+      return stemScore >= 0.85 && same >= Math.ceil(opts.length * 0.75);
+    });
+    if (dup) {
+      logger.warn({ source_number: q.source_number }, 'dropping repeated question');
+      continue;
+    }
+    kept.push(q);
+  }
+  return kept.map((q, i) => ({ ...q, number: i + 1 }));
+}
+
+/**
+ * An image option with no text gets the short caption printed under its picture
+ * («(١)», «أ», «Y»), so the option still reads like the source.
+ */
+function captionImageOptions(
+  questions: MistralExtractedQuestion[],
+  ocr: MistralOcrResult,
+  positions: Map<string, FigurePosition>,
+): MistralExtractedQuestion[] {
+  return questions.map((q) => ({
+    ...q,
+    options: (q.options ?? []).map((opt) => {
+      if (!opt.image_id || (opt.text ?? '').trim()) return opt;
+      const pos = positions.get(opt.image_id);
+      const page = pos ? ocr.pages.find((p) => p.index === pos.page) : undefined;
+      if (!pos || !page) return opt;
+      const h = pos.box.y1 - pos.box.y0;
+      const caption = (page.blocks ?? [])
+        .filter((b) => b.type === 'text' && b.top_left_y != null && b.top_left_x != null)
+        .map((b) => ({
+          text: String(b.content ?? '').replace(/[ⓐ-ⓩⓘ①-⑳⊕⊖]/g, '').trim(),
+          x0: b.top_left_x!,
+          x1: b.bottom_right_x ?? b.top_left_x!,
+          y0: b.top_left_y!,
+        }))
+        .filter(
+          (b) =>
+            b.text &&
+            b.text.replace(/[\s()]/g, '').length <= 4 &&
+            b.y0 >= pos.box.y1 - h * 0.15 &&
+            b.y0 <= pos.box.y1 + h * 0.6 &&
+            Math.min(b.x1, pos.box.x1) - Math.max(b.x0, pos.box.x0) > 0,
+        )
+        .sort((a, b) => a.y0 - b.y0)[0];
+      return caption ? { ...opt, text: caption.text } : opt;
+    }),
+  }));
+}
+
 /** «choice_option» images no option uses are figures of the question itself. */
 function retypeOrphanChoiceImages(questions: MistralExtractedQuestion[]): MistralExtractedQuestion[] {
   return questions.map((q) => {
@@ -1215,7 +1331,8 @@ function fixUnprintedDigitLabels(
     .filter((q) => (q.options ?? []).length >= MIN_MCQ_OPTIONS)
     .map((q) => detectLabelScheme((q.options ?? []).map((o) => o.label)));
   const arabic = schemes.filter((s) => s === 'arabic').length;
-  if (schemes.length === 0 || arabic / schemes.length < 0.6) return questions;
+  // Without OCR badge evidence, only relabel when the document is mostly arabic-lettered.
+  const arabicDominant = schemes.length > 0 && arabic / schemes.length >= 0.6;
 
   return questions.map((q, index) => {
     const options = q.options ?? [];
@@ -1224,7 +1341,22 @@ function fixUnprintedDigitLabels(
     if (!options.every((o, i) => cleanOptionLabel(o.label) === String(i + 1))) return q;
     // Look in this question's OCR text; if it cannot be located, in the whole document.
     const slice = findQuestionSlice(documentText, q, questions[index + 1]);
-    const body = normalizeEasternDigits(slice ? slice.slice(slice.indexOf('\n') + 1) : documentText);
+    // Lines that are arrow chains («(١) ← (٢)») hold content, not option labels.
+    const body = normalizeEasternDigits(slice ? slice.slice(slice.indexOf('\n') + 1) : documentText)
+      .split('\n')
+      .filter((line) => !/[←→]/.test(line))
+      .join('\n');
+    // OCR writes circled option letters as circled digits («① ② ③») inside a numbered
+    // markdown list («1. ①»): those are badges, not printed digit labels.
+    if (/[①-⑳]/.test(body)) {
+      return {
+        ...q,
+        options: options.map((o, i) => ({ ...o, label: labelAt(i, 'arabic') })),
+        correct_answer:
+          q.correct_answer_index != null ? labelAt(q.correct_answer_index, 'arabic') : q.correct_answer,
+      };
+    }
+    if (!arabicDominant) return q;
     const printed = (n: number) =>
       new RegExp(`(?:^|\\n)[ \\t]*[-*]?[ \\t]*[(\\[]?${n}[ \\t]*[)\\].\\-:][ \\t]*\\S`).test(body);
     if (printed(1) && printed(2)) return q;
@@ -2273,7 +2405,7 @@ async function parseQuestionsWithChat(
       ? `${config.DEEPSEEK_API_URL}/v1/chat/completions`
       : `${apiBaseUrl}/chat/completions`;
     const bearer = deepseek ? config.DEEPSEEK_API_KEY : apiKey;
-    const response = await fetch(endpoint, {
+    const response = await fetchWithRetry(endpoint, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${bearer}`,
@@ -2291,7 +2423,7 @@ async function parseQuestionsWithChat(
           { role: 'user', content },
         ],
       }),
-    });
+    }, { label: deepseek ? 'deepseek-chat' : 'mistral-chat' });
     return response;
   };
 
@@ -2718,11 +2850,22 @@ export class MistralQuestionExtractionService {
     // Vision input: marked page previews (figure ids drawn on the page) when figures
     // are cropped; otherwise the raw photos as before.
     let pageImages = collectVisionPagesFromFiles(files);
+    let printedNumbers: Promise<PrintedNumber[]> = Promise.resolve([]);
+    let rasters: Map<number, PageRaster> | undefined;
     if (includeQuestionImages) {
-      const rasters = await collectPageRasters(files, ocr);
+      rasters = await collectPageRasters(files, ocr);
       if (rasters.size > 0) {
         const refined = await refineOcrFigures(ocr, rasters);
         ocr = refined.ocr;
+        // Printed question numbers of photographed pages — read next to the main call.
+        const stripsByPage = new Map<number, string[]>();
+        for (const preview of refined.previews) {
+          if (preview.kind !== 'strip') continue;
+          stripsByPage.set(preview.pageIndex, [...(stripsByPage.get(preview.pageIndex) ?? []), preview.base64]);
+        }
+        printedNumbers = Promise.all(
+          [...stripsByPage].map(([pageIndex, strips]) => readPrintedNumbers(pageIndex, strips)),
+        ).then((perPage) => perPage.flat());
         const previewPages = new Set(refined.previews.map((preview) => preview.pageIndex));
         pageImages = [
           ...refined.previews,
@@ -2742,6 +2885,8 @@ export class MistralQuestionExtractionService {
         mime_type: MistralOcrService.resolveSupportedMime(f),
       })),
       pageImages,
+      printedNumbers,
+      rasters,
       pageRange:
         pages && pages.length > 0
           ? {
@@ -2763,6 +2908,8 @@ export class MistralQuestionExtractionService {
       contentMode?: ExtractionContentMode;
       sourceFiles?: Array<{ filename: string; mime_type: string }>;
       pageImages?: VisionPageImage[];
+      printedNumbers?: Promise<PrintedNumber[]>;
+      rasters?: Map<number, PageRaster>;
       pageRange?: MistralQuestionExtractionResult['page_range'];
     },
   ): Promise<MistralQuestionExtractionResult> {
@@ -2782,6 +2929,7 @@ export class MistralQuestionExtractionService {
       contentMode,
     );
     const positions = collectFigurePositions(ocr);
+    const printed = opts.printedNumbers ? await opts.printedNumbers.catch(() => []) : [];
     let questionsWithPassages = fillMissingPassageIds(
       canonicalizeImageIds(questions, extractedImages),
       passages,
@@ -2814,18 +2962,29 @@ export class MistralQuestionExtractionService {
 
     const sanitized = retypeOrphanChoiceImages(
       bindFigureReferenceOptions(
-        fixUnprintedDigitLabels(
-          attachedQuestions.map((q, _i, arr) => sanitizeMcqOptions(q, arr)),
-          documentContext,
+        applyPrintedOptionOrder(
+          applyPrintedNumbersAfterDedupe(
+            fixUnprintedDigitLabels(
+              attachedQuestions.map((q, _i, arr) => sanitizeMcqOptions(q, arr)),
+              documentContext,
+            ),
+            printed,
+          ),
+          ocr,
         ),
         positions,
       ),
     );
+    // Short symbol options on photographed pages: re-read from an enlarged crop.
+    const regionChecked = orderCaptionedImageOptions(
+      captionImageOptions(await refineSymbolOptionsFromRegions(sanitized, ocr, opts.rasters), ocr, positions),
+      ocr,
+    );
     // With page images the model matched figures by sight (marked previews); the text
     // heuristic that moves figures between questions would only undo that.
     let questionsWithImages = (opts.pageImages?.length ?? 0) > 0
-      ? sanitized
-      : relocateMisplacedFigures(sanitized);
+      ? regionChecked
+      : relocateMisplacedFigures(regionChecked);
     let imageUploadWarnings: string[] = [];
     if (opts.includeQuestionImages) {
       questionsWithImages = await combineMultiImageFigures(questionsWithImages, positions);
