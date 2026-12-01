@@ -1,3 +1,4 @@
+import sharp from 'sharp';
 import { assertMistralConfigured, DEFAULT_MISTRAL_CHAT_MODEL, getMistralConfig } from '../config/mistral';
 import {
   buildQuestionExtractionPrompt,
@@ -27,7 +28,7 @@ import {
   orderCaptionedImageOptions,
 } from './ocrOptionLayout';
 import { applyPrintedNumbers, readPrintedNumbers, type PrintedNumber } from './ocrQuestionNumbers';
-import { refineSymbolOptionsFromRegions } from './ocrOptionRegions';
+import { findStemBlock, refineSymbolOptionsFromRegions } from './ocrOptionRegions';
 import {
   cleanOptionLabel,
   detectLabelScheme,
@@ -37,7 +38,13 @@ import {
   remapAnswerIndex,
 } from '../utils/optionLabels';
 import { refineOcrFigures } from './ocrFigureRefine';
-import { type Box, type ComposePart, boxFromOcr, composeFiguresDataUri } from './ocrFigureCrop';
+import {
+  type Box,
+  type ComposePart,
+  boxFromOcr,
+  composeFiguresDataUri,
+  cropRasterToJpegDataUri,
+} from './ocrFigureCrop';
 import {
   imageRaster,
   pdfPagesWithoutText,
@@ -1978,6 +1985,145 @@ function optionImageIds(question: MistralExtractedQuestion): Set<string> {
 }
 
 /**
+ * Photographed pages: a question's figures cut as one area of the page.
+ *
+ * Separate OCR picture crops lose what lies between and under them — the names and
+ * «(١) … (٤)» labels the options refer to, or a picture OCR did not detect — and the
+ * model sometimes adds a figure of an earlier question. Pictures above the previous
+ * question's stem are dropped; the rest, with the short captions next to them, are cut
+ * from the page raster as one image.
+ */
+function regionCropStemFigures(
+  questions: MistralExtractedQuestion[],
+  ocr: MistralOcrResult,
+  positions: Map<string, FigurePosition>,
+  rasters: Map<number, PageRaster> | undefined,
+): Promise<MistralExtractedQuestion[]> {
+  if (!rasters || rasters.size === 0) return Promise.resolve(questions);
+  const pages = new Map(ocr.pages.filter((p) => p.scanned && rasters.has(p.index)).map((p) => [p.index, p]));
+  if (pages.size === 0) return Promise.resolve(questions);
+  const stems = questions.map((q) => {
+    for (const page of pages.values()) {
+      const box = findStemBlock(page, q);
+      if (box) return { page: page.index, box };
+    }
+    return null;
+  });
+
+  return Promise.all(
+    questions.map(async (question, qi) => {
+      const optionIds = optionImageIds(question);
+      const images = (question.question_images ?? []) as InternalQuestionImage[];
+      const stemImages = images.filter(
+        (img) => !optionIds.has(img.image_id) && !isChoiceOptionImage(img) && positions.has(img.image_id),
+      );
+      const stem = stems[qi];
+      if (!stem || stemImages.length === 0) return question;
+      const page = pages.get(stem.page)!;
+      const prev = stems
+        .slice(0, qi)
+        .reverse()
+        .find((s) => s && s.page === stem.page && s.box.y0 < stem.box.y0);
+      const next = stems.slice(qi + 1).find((s) => s && s.page === stem.page && s.box.y0 > stem.box.y0);
+      const onPage = stemImages.filter((img) => positions.get(img.image_id)!.page === stem.page);
+      // Above the previous question's stem: a figure of an earlier question.
+      const stale = new Set(
+        onPage.filter((img) => prev && positions.get(img.image_id)!.box.y1 < prev.box.y0).map((img) => img.image_id),
+      );
+      const kept = onPage.filter((img) => !stale.has(img.image_id));
+      const bottomLimit = next ? next.box.y0 : (page.dimensions?.height ?? 0);
+      // Only a row of pictures under the question text: tables, figures beside the stem
+      // or reaching into the next question keep their own crops.
+      const simpleRow = kept.every((img) => {
+        const box = positions.get(img.image_id)!.box;
+        return (
+          !(img.image_type || '').toLowerCase().includes('table') &&
+          box.y0 >= stem.box.y1 - 2 &&
+          box.y1 <= bottomLimit
+        );
+      });
+      if (kept.length < 2 || !simpleRow) {
+        return stale.size
+          ? { ...question, question_images: images.filter((img) => !stale.has(img.image_id)) }
+          : question;
+      }
+
+      const W = page.dimensions?.width ?? 0;
+      const H = page.dimensions?.height ?? 0;
+      let area = kept
+        .map((img) => positions.get(img.image_id)!.box)
+        .reduce((u, b) => ({
+          x0: Math.min(u.x0, b.x0),
+          y0: Math.min(u.y0, b.y0),
+          x1: Math.max(u.x1, b.x1),
+          y1: Math.max(u.y1, b.y1),
+        }));
+      // Short captions / labels touching the area (names, «(٣)»), never option lines.
+      const captions = (page.blocks ?? [])
+        .filter((b) => b.type === 'text')
+        .map((b) => ({ box: boxFromOcr(b), text: String(b.content ?? '').trim() }))
+        .filter(
+          (c): c is { box: Box; text: string } =>
+            !!c.box &&
+            c.text.length > 0 &&
+            c.text.length <= 24 &&
+            !/[←→①-⑳ⓐ-ⓩ]/.test(c.text) &&
+            c.box.y0 >= stem.box.y1 - 2 &&
+            c.box.y1 <= bottomLimit,
+        );
+      for (let pass = 0; pass < 3; pass++) {
+        const lineH = 22;
+        for (const c of captions) {
+          const touches = c.box.y0 <= area.y1 + lineH && c.box.y1 >= area.y0 - 4;
+          if (!touches) continue;
+          area = {
+            x0: Math.min(area.x0, c.box.x0),
+            y0: Math.min(area.y0, c.box.y0),
+            x1: Math.max(area.x1, c.box.x1),
+            y1: Math.max(area.y1, c.box.y1),
+          };
+        }
+      }
+      const padX = W * 0.04;
+      area = {
+        x0: Math.max(0, area.x0 - padX),
+        y0: Math.max(0, area.y0 - 4),
+        x1: Math.min(W || area.x1, area.x1 + padX),
+        y1: Math.min(bottomLimit - 1, area.y1 + 4),
+      };
+      const raster = rasters.get(stem.page)!.buffer;
+      const meta = await sharp(raster).metadata();
+      const sx = (meta.width ?? W) / (W || 1);
+      const sy = (meta.height ?? H) / (H || 1);
+      const crop = await cropRasterToJpegDataUri(raster, {
+        x0: Math.round(area.x0 * sx),
+        y0: Math.round(area.y0 * sy),
+        x1: Math.round(area.x1 * sx),
+        y1: Math.round(area.y1 * sy),
+      });
+      if (!crop) return question;
+      const replaced = new Set([...kept.map((img) => img.image_id), ...stale]);
+      const id = `q${question.number}-figures.jpeg`;
+      positions.set(id, { page: stem.page, box: area });
+      return {
+        ...question,
+        question_images: [
+          {
+            image_id: id,
+            page_index: stem.page,
+            image_type: 'question_figure',
+            short_description:
+              kept.map((img) => img.short_description).filter(Boolean).join(' + ') || 'أشكال السؤال',
+            image_base64: crop,
+          } as InternalQuestionImage,
+          ...images.filter((img) => !replaced.has(img.image_id)),
+        ],
+      };
+    }),
+  );
+}
+
+/**
  * Question Bank stores one picture per question and one per option. When a question
  * has several figures/tables, or an option several pictures, combine them into one
  * image laid out like the page; the combined image is what gets stored.
@@ -2987,7 +3133,10 @@ export class MistralQuestionExtractionService {
       : relocateMisplacedFigures(regionChecked);
     let imageUploadWarnings: string[] = [];
     if (opts.includeQuestionImages) {
-      questionsWithImages = await combineMultiImageFigures(questionsWithImages, positions);
+      questionsWithImages = await combineMultiImageFigures(
+        await regionCropStemFigures(questionsWithImages, ocr, positions, opts.rasters),
+        positions,
+      );
       const uploadResult = await uploadQuestionImagesToCloudinary(questionsWithImages);
       questionsWithImages = hydrateOptionImageUrls(uploadResult.questions);
       imageUploadWarnings = uploadResult.warnings;

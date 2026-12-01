@@ -62,7 +62,7 @@ function blockBox(b: {
 }
 
 /** OCR block that starts this question (best match of its opening words). */
-function findStemBlock(page: MistralOcrPage, q: MistralExtractedQuestion): Box | null {
+export function findStemBlock(page: MistralOcrPage, q: MistralExtractedQuestion): Box | null {
   const stem = [q.prompt_text, q.question_text].filter(Boolean).join(' ');
   const words = normalizeForMatch(stem)
     .split(' ')
