@@ -38,6 +38,8 @@ import {
   remapAnswerIndex,
 } from '../utils/optionLabels';
 import { refineOcrFigures } from './ocrFigureRefine';
+import { computeQuestionBounds } from './ocrQuestionBounds';
+import { validateExtractedQuestions } from './questionExtractionValidation';
 import {
   type Box,
   type ComposePart,
@@ -3141,6 +3143,17 @@ export class MistralQuestionExtractionService {
       questionsWithImages = hydrateOptionImageUrls(uploadResult.questions);
       imageUploadWarnings = uploadResult.warnings;
     }
+
+    // Question boundaries from OCR geometry + semantic checks. Flags only: the
+    // extracted text, options and crops are never rewritten here.
+    const bounds = computeQuestionBounds(questionsWithImages, ocr, positions);
+    const pageSizes = new Map(
+      ocr.pages.map((p) => [p.index, { width: p.dimensions?.width, height: p.dimensions?.height }] as const),
+    );
+    questionsWithImages = validateExtractedQuestions(
+      questionsWithImages.map((q, i) => ({ ...q, bounding_box: bounds[i] })),
+      { expectImageUrls: opts.includeQuestionImages, pageSizes },
+    );
 
     const resolvedContentType =
       contentMode === 'general'

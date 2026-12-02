@@ -96,6 +96,21 @@ export const MistralExtractedQuestionSchema = z
     correct_answer_inferred: z.boolean().optional().default(false),
     /** 0–1 وضوح الاستخراج وحدود السؤال */
     confidence: z.number().min(0).max(1).optional(),
+    /** نوع محتوى السؤال: نص فقط / صورة كاملة / نص + صورة */
+    question_kind: z.enum(['text', 'image', 'mixed']).optional(),
+    /** يحتاج مراجعة يدوية (لم يُعدَّل المحتوى تلقائياً) */
+    needs_review: z.boolean().optional(),
+    review_reasons: z.array(z.string()).optional(),
+    /** صندوق السؤال في الصفحة الأصلية (إحداثيات OCR) */
+    bounding_box: z
+      .object({
+        page_index: z.number().int().nonnegative(),
+        x: z.number(),
+        y: z.number(),
+        width: z.number().nonnegative(),
+        height: z.number().nonnegative(),
+      })
+      .nullish(),
   })
   .superRefine((question, ctx) => {
     if (!isValidMistralOptionCount(question.options.length)) {
