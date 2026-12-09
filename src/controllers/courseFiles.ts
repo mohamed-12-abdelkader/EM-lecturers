@@ -8,6 +8,11 @@ import { asyncWrapper, HttpError } from '../utils';
 import { parseNumberInput } from '../utils/requestParsers';
 import { courseFilesConfig, resolveCoursePdfLocalPath } from '../config/courseFiles';
 import { CourseFilesService, type CourseFileRow, type RequestUser } from '../services/courseFiles';
+import {
+  clearCourseFilePdfPreviewCache,
+  getCourseFilePdfPreviewMeta,
+  getCourseFilePdfPreviewPage,
+} from '../services/courseFilePdfPreview';
 import { FileStorageService } from '../modules/myFiles/services/fileStorage.service';
 import { COURSE_CONTENT_ROLES } from '../services/courseAccessControl';
 import { NotificationService } from '../services/notifications';
@@ -284,7 +289,36 @@ async function deleteCourseFile(req: Request, res: Response) {
     ? parseId(req.params.courseId, 'معرف الكورس')
     : undefined;
   await CourseFilesService.delete(requestUser(req), fileId, expectedCourseId);
+  await clearCourseFilePdfPreviewCache(fileId);
   return res.json({ success: true, message: 'تم حذف الملف بنجاح' });
+}
+
+/** معاينة صفحات PDF مرسومة بـ MuPDF — يعرض العربية بشكل صحيح بخلاف pdf.js */
+async function previewCourseFileMeta(req: Request, res: Response) {
+  const fileId = parseId(req.params.fileId, 'معرف الملف');
+  const file = await CourseFilesService.getAccessibleFile(requestUser(req), fileId);
+  const meta = await getCourseFilePdfPreviewMeta(file);
+  return res.json({
+    success: true,
+    data: {
+      fileId: file.id,
+      pageCount: meta.pageCount,
+      dpi: meta.dpi,
+    },
+  });
+}
+
+async function previewCourseFilePage(req: Request, res: Response) {
+  const fileId = parseId(req.params.fileId, 'معرف الملف');
+  const page = parseId(req.params.page, 'رقم الصفحة');
+  const file = await CourseFilesService.getAccessibleFile(requestUser(req), fileId);
+  const { buffer, contentType } = await getCourseFilePdfPreviewPage(file, page);
+
+  res.setHeader('Cache-Control', 'private, max-age=3600');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('Content-Length', String(buffer.length));
+  return res.send(buffer);
 }
 
 function wantsJsonView(req: Request): boolean {
@@ -506,6 +540,22 @@ courseFilesByCourseRouter.patch(
 );
 
 courseFilesRouter.route('/:fileId/view').get(...courseFileViewHandlers).post(...courseFileViewHandlers).head(...courseFileViewHandlers);
+
+courseFilesRouter.get(
+  '/:fileId/preview-meta',
+  attachAccessTokenFromQuery,
+  authMiddleware([...VIEW_ROLES]),
+  courseFilesViewRateLimit,
+  wrap(previewCourseFileMeta),
+);
+
+courseFilesRouter.get(
+  '/:fileId/preview-page/:page',
+  attachAccessTokenFromQuery,
+  authMiddleware([...VIEW_ROLES]),
+  courseFilesViewRateLimit,
+  wrap(previewCourseFilePage),
+);
 
 courseFilesRouter.get(
   '/:fileId',
