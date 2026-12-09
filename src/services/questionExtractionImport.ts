@@ -189,6 +189,21 @@ function placeholderOptions(correctAnswer?: string | null): string[] {
   return [...ARABIC_OPTION_LABELS.slice(0, 4)];
 }
 
+/** حدود أعمدة VARCHAR في قاعدة البيانات (question_media.media_name / question_passages.title) */
+const MEDIA_NAME_MAX = 255;
+const PASSAGE_TITLE_MAX = 500;
+
+function clipText(value: string | null | undefined, max: number): string | null {
+  const text = (value ?? '').replace(/\s+/g, ' ').trim();
+  if (!text) return null;
+  return text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text;
+}
+
+/** اسم الوسائط: وصف الصورة من OCR قد يكون طويلاً، فنقصه ليناسب VARCHAR(255) */
+function mediaNameFromImage(image?: MistralQuestionImage): string | null {
+  return clipText(image?.short_description, MEDIA_NAME_MAX) ?? clipText(image?.image_id, MEDIA_NAME_MAX);
+}
+
 function mediaTypeFromImage(image?: MistralQuestionImage): 'image' | 'diagram' | 'chart' {
   if (image?.image_type === 'chart' || image?.image_type === 'diagram') {
     return image.image_type;
@@ -340,7 +355,7 @@ export class QuestionExtractionImportService {
           `INSERT INTO question_passages (lesson_id, title, content, order_index)
            VALUES ($1, $2, $3, 0)
            RETURNING *`,
-          [lessonId, passage.title || null, passage.content],
+          [lessonId, clipText(passage.title, PASSAGE_TITLE_MAX), passage.content],
         );
         passageMap.set(passage.passage_id, result.rows[0].id);
         importedPassages.push({
@@ -441,7 +456,7 @@ export class QuestionExtractionImportService {
                 questionId,
                 mediaTypeFromImage(stem),
                 stem.image_url,
-                stem.short_description || stem.image_id,
+                mediaNameFromImage(stem),
                 teacherId,
               ],
             );
@@ -481,7 +496,7 @@ export class QuestionExtractionImportService {
                 questionId,
                 mediaTypeFromImage(mediaImage),
                 mediaImage.image_url,
-                mediaImage.short_description || mediaImage.image_id,
+                mediaNameFromImage(mediaImage),
                 teacherId,
               ],
             );

@@ -38,6 +38,7 @@ export type ValidatableImage = {
 
 export type ValidatableQuestion = {
   number: number;
+  source_number?: string | null;
   question_text?: string | null;
   prompt_text?: string | null;
   options?: ValidatableOption[] | null;
@@ -238,8 +239,16 @@ export function validateExtractedQuestions<T extends ValidatableQuestion>(
   for (const owners of textOwners.values()) {
     if (owners.length > 1) owners.forEach((i) => add(i, 'duplicate_question_text'));
   }
+  // Parts of one multi-part question («35-1», «35-2») share their figure on purpose.
+  const familyOf = (i: number) => {
+    const raw = String(questions[i].source_number ?? '').trim();
+    const base = raw.match(/^(.+?)\s*[-–.]\s*[0-9٠-٩]+$/u)?.[1];
+    return base ? `family:${base}` : `own:${i}`;
+  };
   for (const owners of imageOwners.values()) {
-    if (owners.length > 1) owners.forEach((i) => add(i, 'image_shared_with_other_question'));
+    if (owners.length > 1 && new Set(owners.map(familyOf)).size > 1) {
+      owners.forEach((i) => add(i, 'image_shared_with_other_question'));
+    }
   }
 
   // --- boundaries ---

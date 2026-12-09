@@ -1,6 +1,7 @@
 import pool from '../../../db/pool';
 import { whatsappConfig } from '../config/whatsapp';
-import { normalizePhone } from '../gateway/whatsappGatewayClient';
+import { resolveOutboundTo } from '../gateway/whatsappContact';
+
 import { logger } from '../../../utils';
 import {
   PARENT_EXAM_NO_SESSION,
@@ -52,7 +53,8 @@ export class WhatsAppOutboundQueue {
       [
         params.serviceId ?? null,
         params.sessionSlug,
-        normalizePhone(params.to),
+        resolveOutboundTo(params.to),
+
         params.body,
         params.mediaUrl ?? null,
         params.tenantId ?? null,

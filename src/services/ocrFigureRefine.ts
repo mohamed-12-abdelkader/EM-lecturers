@@ -16,6 +16,7 @@ import {
   findUncoveredFigures,
   ocrBoxToWork,
   padIntoWhitespace,
+  splitTextColumn,
   workBoxToOcr,
   workBoxToRaster,
 } from './ocrFigureCrop';
@@ -95,11 +96,27 @@ export async function refineOcrFigures(
       const blocks = page.blocks ?? [];
       const textBoxes: TextBox[] = [];
       const bodyBlocks: Box[] = [];
+      // Figures beside a text column that OCR folded into one page-sized text block.
+      const sideFigures: Box[] = [];
       for (const block of blocks) {
         if (block.type === 'image' || block.type === 'table') continue;
         const box = toWork(block);
         if (!box) continue;
-        textBoxes.push({ ...box, text: String(block.content ?? '') });
+        const content = String(block.content ?? '');
+        if (raster.scanned && (block.type === 'list' || block.type === 'text')) {
+          const lineCount = content.split('\n').filter((l) => l.trim()).length;
+          const split = splitTextColumn(ink, box, lineCount);
+          if (split) {
+            // The block covers drawings: use its text lines instead of its box.
+            for (const line of split.lines) {
+              textBoxes.push({ ...line, text: content });
+              bodyBlocks.push(line);
+            }
+            sideFigures.push(...split.figures);
+            continue;
+          }
+        }
+        textBoxes.push({ ...box, text: content });
         if (block.type !== 'header' && block.type !== 'footer') bodyBlocks.push(box);
       }
 
@@ -118,7 +135,7 @@ export async function refineOcrFigures(
       const bounds = contentBounds(
         ink,
         bodyBlocks,
-        seeds.map((s) => s.box),
+        [...seeds.map((s) => s.box), ...sideFigures],
       );
 
       const finalBoxes = seeds.map((seed) =>
@@ -176,15 +193,42 @@ export async function refineOcrFigures(
 
       // Figures OCR missed — only where there is no text layer to trust (photos, scans).
       if (raster.scanned) {
-        const found = findUncoveredFigures(ink, textBoxes, finalBoxes, bounds);
         let n = 0;
+        const sideBoxes = sideFigures.filter(
+          (s) => !finalBoxes.some((f) => boxIntersection(f, s) > boxArea(s) * 0.3),
+        );
+        for (const side of sideBoxes) {
+          const rasterBox = cropBox(ink, side);
+          const crop = await cropRasterToJpegDataUri(raster.buffer, rasterBox);
+          if (!crop) continue;
+          const ocrBox = workBoxToOcr(side, ink, page.dimensions);
+          const id = `p${page.index}-fig-${n++}.jpeg`;
+          page.images.push({
+            id,
+            page_index: page.index,
+            top_left_x: Math.round(ocrBox.x0),
+            top_left_y: Math.round(ocrBox.y0),
+            bottom_right_x: Math.round(ocrBox.x1),
+            bottom_right_y: Math.round(ocrBox.y1),
+            image_base64: crop,
+            detected_by: 'layout',
+            annotation: {
+              image_type: 'question_figure',
+              short_description: 'شكل/رسم بجوار نص السؤال لم يحدده OCR — راجع صورة الصفحة المعلّمة',
+            },
+          });
+          insertFigurePlaceholder(page, id, ocrBox.y0);
+          marks.push({ id, box: rasterBox });
+        }
+        const known = [...finalBoxes, ...sideBoxes];
+        const found = findUncoveredFigures(ink, textBoxes, known, bounds);
         for (const candidate of found) {
           const grown = expandBoxOverInk(ink, candidate, {
-            blockers: finalBoxes,
+            blockers: known,
             bounds,
             bodyText: bodyTextBoxes(textBoxes, candidate),
           });
-          if (finalBoxes.some((f) => boxIntersection(f, grown) > boxArea(grown) * 0.3)) continue;
+          if (known.some((f) => boxIntersection(f, grown) > boxArea(grown) * 0.3)) continue;
           const rasterBox = cropBox(ink, grown);
           const crop = await cropRasterToJpegDataUri(raster.buffer, rasterBox);
           if (!crop) continue;

@@ -50,8 +50,29 @@ import {
   parseLectureDurationInput,
   remainingSeconds,
 } from '../services/lectureExamAttemptPolicy';
+import {
+  applyDriveStreamHeaders,
+  extractGoogleDriveFileId,
+  openGoogleDriveVideoStream,
+} from '../utils/googleDriveVideoStream';
 
 export const router = Router();
+
+/** يسمح لعنصر <video src> بإرسال التوكن في query */
+function promoteQueryAccessToken(
+  req: import('express').Request,
+  _res: import('express').Response,
+  next: import('express').NextFunction,
+) {
+  if (!req.headers.authorization) {
+    const raw = req.query.access_token ?? req.query.token;
+    const candidate = Array.isArray(raw) ? raw[0] : raw;
+    if (typeof candidate === 'string' && candidate.trim()) {
+      req.headers.authorization = `Bearer ${candidate.trim()}`;
+    }
+  }
+  next();
+}
 
 // إعدادات multer لرفع صور الكورسات
 const courseImageStorage = multer.diskStorage({
@@ -659,7 +680,8 @@ router.post(
 
     if (activationCode.is_free) {
       return res.status(400).json({
-        message: 'هذا الكورس مجاني — المحتوى متاح مباشرة بدون كود تفعيل',
+        message: 'هذا الكورس مجاني — اشترك فيه من زر الاشتراك المجاني بدون كود تفعيل',
+        reason: 'use_activate_free',
         course: {
           id: activationCode.course_id,
           title: activationCode.course_title,
@@ -760,7 +782,8 @@ router.post(
     );
     if (freeCourseCheck.rowCount && freeCourseCheck.rows[0].is_free) {
       return res.status(400).json({
-        message: 'هذا الكورس مجاني — المحتوى متاح مباشرة بدون كود تفعيل',
+        message: 'هذا الكورس مجاني — اشترك فيه من زر الاشتراك المجاني بدون كود تفعيل',
+        reason: 'use_activate_free',
         course: {
           id: freeCourseCheck.rows[0].id,
           title: freeCourseCheck.rows[0].title,
@@ -860,7 +883,7 @@ router.post(
   }),
 );
 
-// تفعيل الكورس المجاني للطالب (بدون كود) — عندما سعر الكورس = 0
+// اشتراك الطالب في كورس مجاني (بدون كود) — يسجّل enrollment ثم يفتح المحتوى
 router.post(
   '/activate-free',
   authMiddleware(['student']),
@@ -885,22 +908,25 @@ router.post(
       id: number;
       title: string;
       price: number | string;
-      grade_id: number;
+      grade_id: number | null;
       teacher_id: number;
       is_free: boolean;
     };
 
-    if (course.is_free) {
+    const price = Number(course.price);
+    const isFreeCourse = course.is_free === true || (!Number.isNaN(price) && price <= 0);
+    if (!isFreeCourse) {
       return res.status(400).json({
-        message: 'هذا الكورس مجاني — المحتوى متاح مباشرة بدون تفعيل',
-        course: { id: course.id, title: course.title, is_free: true },
+        message: 'هذا الكورس مدفوع. استخدم كود التفعيل لتفعيل الكورس.',
+        reason: 'not_free',
       });
     }
 
-    const price = Number(course.price);
-    if (price > 0) {
-      return res.status(400).json({
-        message: 'هذا الكورس مدفوع. استخدم كود التفعيل لتفعيل الكورس.',
+    if (!(await CourseAccessService.studentMatchesCourseGrade(studentId, courseId))) {
+      return res.status(403).json({
+        message: 'هذا الكورس لصف دراسي آخر — مش متاح لصفك',
+        reason: 'wrong_grade',
+        course: { id: course.id, title: course.title, is_free: true },
       });
     }
 
@@ -911,18 +937,26 @@ router.post(
     if (existingEnrollment.rowCount && existingEnrollment.rowCount > 0) {
       return res.status(200).json({
         message: 'أنت مشترك في هذا الكورس بالفعل',
-        course: { id: course.id, title: course.title },
+        already_enrolled: true,
+        course: { id: course.id, title: course.title, is_free: true },
       });
     }
 
     await pool.query(
-      'INSERT INTO enrollments (user_id, course_id) VALUES ($1, $2) ON CONFLICT (user_id, course_id) DO NOTHING',
+      `INSERT INTO enrollments (user_id, course_id)
+       VALUES ($1, $2)
+       ON CONFLICT (user_id, course_id) DO NOTHING`,
       [studentId, courseId],
     );
 
     try {
-      const group = await ChatService.getOrCreateTeacherGradeGroup(course.grade_id, course.teacher_id);
-      await ChatService.addMember(group.id, studentId, 'student');
+      if (course.grade_id != null) {
+        const group = await ChatService.getOrCreateTeacherGradeGroup(
+          course.grade_id,
+          course.teacher_id,
+        );
+        await ChatService.addMember(group.id, studentId, 'student');
+      }
     } catch (err) {
       console.warn('activate-free: chat group add failed', err);
     }
@@ -930,12 +964,18 @@ router.post(
     try {
       await pool.query(
         `INSERT INTO notifications (user_id, title, message, type, course_id) VALUES ($1, $2, $3, $4, $5)`,
-        [studentId, 'كورس جديد متاح', `تم تفعيل كورس "${course.title}" لك`, 'course_opened', courseId],
+        [
+          studentId,
+          'تم الاشتراك في كورس مجاني',
+          `أصبحت مشتركاً في كورس "${course.title}"`,
+          'course_opened',
+          courseId,
+        ],
       );
       ExpoPushService.sendPushNotification(
         studentId,
-        'كورس جديد متاح',
-        `تم تفعيل كورس "${course.title}" لك`,
+        'تم الاشتراك في كورس مجاني',
+        `أصبحت مشتركاً في كورس "${course.title}"`,
         { type: 'course_opened', course_id: courseId },
       ).catch((e) => console.error('Expo push error:', e));
     } catch (_) {
@@ -943,8 +983,9 @@ router.post(
     }
 
     res.status(200).json({
-      message: 'تم تفعيل الكورس بنجاح',
-      course: { id: course.id, title: course.title },
+      message: 'تم الاشتراك في الكورس المجاني بنجاح',
+      already_enrolled: false,
+      course: { id: course.id, title: course.title, is_free: true },
     });
   }),
 );
@@ -1411,7 +1452,7 @@ router.get(
             avatar: row.avatar,
             created_at: row.created_at,
             is_free: row.is_free === true,
-            is_activated: row.is_activated || row.is_free === true,
+            is_activated: row.is_activated === true,
           },
           gradesMap,
         ),
@@ -1990,9 +2031,19 @@ router.get(
     if (user.role === 'student') {
       const accessCheck = await CourseAccessService.checkStudentAccess(user.id, courseId);
       if (!accessCheck.hasAccess) {
+        const freeInfo = await pool.query(
+          `SELECT title, COALESCE(is_free, FALSE) AS is_free, price FROM courses WHERE id = $1`,
+          [courseId],
+        );
+        const courseMeta = freeInfo.rows[0];
         return res.status(403).json({
           access: false,
           message: accessCheck.message || 'تم حجب المحتوي لحين تجديد الاشتراك',
+          reason: accessCheck.reason,
+          is_free: courseMeta?.is_free === true || Number(courseMeta?.price) <= 0,
+          course: courseMeta
+            ? { id: courseId, title: courseMeta.title, is_free: courseMeta.is_free === true }
+            : { id: courseId },
         });
       }
     } else {
@@ -5399,6 +5450,95 @@ router.get(
       message: 'تم جلب رابط الفيديو بنجاح',
       ...(viewTracking ?? {}),
     });
+  }),
+);
+
+/**
+ * بث فيديو Google Drive عبر السيرفر (نفس الأصل) حتى يعمل seeking وأزرار Plyr.
+ * يدعم Range ويقرأ التوكن من Authorization أو ?access_token=
+ */
+router.get(
+  '/video/:videoId/drive-stream',
+  promoteQueryAccessToken,
+  authMiddleware(),
+  asyncWrapper(async (req, res) => {
+    const videoId = Number(req.params.videoId);
+    const userId = req.user!.id;
+    const userRole = req.user!.role;
+
+    if (!Number.isFinite(videoId) || videoId <= 0) {
+      return res.status(400).json({ message: 'Invalid video ID' });
+    }
+
+    const videoResult = await pool.query(
+      `SELECT 
+        lv.id,
+        lv.video_url,
+        l.id as lecture_id,
+        c.id as course_id,
+        c.teacher_id
+      FROM lecture_videos lv
+      JOIN lectures l ON lv.lecture_id = l.id
+      JOIN courses c ON l.course_id = c.id
+      WHERE lv.id = $1`,
+      [videoId],
+    );
+
+    if (!videoResult.rowCount) {
+      return res.status(404).json({ message: 'Video not found' });
+    }
+
+    const videoInfo = videoResult.rows[0];
+    const courseId = videoInfo.course_id as number;
+
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { canAccessCourseContent } = require('../utils/courseAccess');
+    const hasAccess = await canAccessCourseContent(courseId, userId, userRole);
+    if (!hasAccess) {
+      return res.status(403).json({ message: 'ليس لديك صلاحية لمشاهدة هذا الفيديو' });
+    }
+
+    if (userRole === 'student') {
+      const modeAccess = await LectureAccessService.checkStudentLectureAccess(
+        videoInfo.lecture_id,
+        userId,
+      );
+      if (!modeAccess.can_access) {
+        return res.status(403).json({ message: modeAccess.message, status: modeAccess.status });
+      }
+
+      const canAccessLecture = await LectureExamService.canStudentAccessLecture(
+        videoInfo.lecture_id,
+        userId,
+      );
+      if (!canAccessLecture) {
+        return res.status(403).json({
+          message: 'المحاضرة مقفولة حتى تنجح في الامتحان السابق',
+          status: 'locked',
+        });
+      }
+    }
+
+    const fileId = extractGoogleDriveFileId(String(videoInfo.video_url || ''));
+    if (!fileId) {
+      return res.status(400).json({ message: 'هذا الفيديو ليس من Google Drive' });
+    }
+
+    try {
+      const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+      const upstream = await openGoogleDriveVideoStream(fileId, rangeHeader);
+      applyDriveStreamHeaders(res, upstream.headers, upstream.status);
+      upstream.body.on('error', () => {
+        if (!res.headersSent) res.status(502).end();
+        else res.destroy();
+      });
+      upstream.body.pipe(res);
+    } catch {
+      return res.status(502).json({
+        message:
+          'تعذر بث الفيديو من Google Drive. تأكد أن الملف مشارك (Anyone with the link — Viewer).',
+      });
+    }
   }),
 );
 

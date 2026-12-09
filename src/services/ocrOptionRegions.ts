@@ -20,6 +20,7 @@ import { cleanOptionLabel, detectLabelScheme, labelAt } from '../utils/optionLab
 import type { MistralOcrPage, MistralOcrResult } from './mistralOcr';
 import {
   fixOptionReadingOrder,
+  isParentheticalChoice,
   isRtlSymbolSequence,
   normalizeForMatch,
   optionSimilarity,
@@ -41,6 +42,7 @@ export function isShortSymbolOption(text: string): boolean {
   if (/^\(?\s*(?:[A-Za-z]|[0-9٠-٩]{1,2})\s*\)?$/.test(t)) return true;
   if (/^(?:\(?[A-Za-z0-9٠-٩]\)?\s*فقط|فقط\s*\(?[A-Za-z0-9٠-٩]\)?)$/.test(t)) return true;
   if (/[←]/.test(t) || /(?:^|\s)[٠-٩0-9]?\s?ن(?:\s|$)/.test(t)) return true;
+  if (isParentheticalChoice(t)) return true;
   return isRtlSymbolSequence(t.replace(/→/g, '←'), true);
 }
 
@@ -819,6 +821,189 @@ async function rereadConfusableOptions(
   }
 }
 
+const SYMBOL_LETTER = '[ء-غف-ي]';
+const PAIR_LABELS = new Set(['ا', 'أ', 'ب', 'ج', 'د', 'ه', 'هـ']);
+
+export type LetterPairRead = {
+  pair: [string, string];
+  /** `reading`: letters already in reading order; `visual`: left-to-right; `unknown`. */
+  order: 'reading' | 'visual' | 'unknown';
+};
+
+/**
+ * Option made of two single-letter symbols around a slash («س / ص», «ص / ل»): the names
+ * of drawn parts. The circled option label may be read as a digit, a letter or glued to
+ * the first letter («بص / ل»); where it sits tells the reading order of the read.
+ */
+export function parseLetterPair(text: string): LetterPairRead | null {
+  const raw = String(text ?? '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\\textcircled\s*(?:\{[^}]*\}|\S)/g, ' ')
+    .replace(/ی/g, 'ي')
+    .replace(/ک/g, 'ك')
+    .trim();
+  const slash = raw.indexOf('/');
+  if (slash < 0 || raw.indexOf('/', slash + 1) >= 0) return null;
+  const leftRaw = raw.slice(0, slash);
+  const rightRaw = raw.slice(slash + 1);
+  const junk = /[Ⓐ-Ⓩⓐ-ⓩ①-⑳⓪⊕⊖⊗⊙●○◯()[\].:|\-–]|[0-9٠-٩]/g;
+  const letters = (s: string) =>
+    s
+      .replace(junk, ' ')
+      .split(/\s+/)
+      .filter(Boolean);
+  const left = letters(leftRaw);
+  const right = letters(rightRaw);
+  if (left.some((t) => new RegExp(`[^${SYMBOL_LETTER.slice(1, -1)}]`, 'u').test(t))) return null;
+  if (right.some((t) => new RegExp(`[^${SYMBOL_LETTER.slice(1, -1)}]`, 'u').test(t))) return null;
+  const hasMark = (s: string) => /[Ⓐ-Ⓩⓐ-ⓩ①-⑳⓪⊕⊖⊗⊙●○◯]|[0-9٠-٩]/.test(s);
+  const flat = (xs: string[]) => xs.flatMap((x) => [...x]);
+  const l = flat(left);
+  const r = flat(right);
+
+  if (l.length === 1 && r.length === 1) {
+    const order = hasMark(leftRaw) ? 'reading' : hasMark(rightRaw) ? 'visual' : 'unknown';
+    return { pair: [l[0], r[0]], order };
+  }
+  // Label letter glued to / next to a symbol: «ب ص / ل» (start) or «ل / ص ب» (end).
+  if (l.length === 2 && r.length === 1 && PAIR_LABELS.has(l[0])) {
+    return { pair: [l[1], r[0]], order: 'reading' };
+  }
+  if (l.length === 1 && r.length === 2 && PAIR_LABELS.has(r[1])) {
+    return { pair: [l[0], r[0]], order: 'visual' };
+  }
+  return null;
+}
+
+/** Pair in reading order, picking the orientation closest to the earlier read when unsure. */
+function orientPair(read: LetterPairRead, earlier: [string, string] | null): [string, string] {
+  const [a, b] = read.pair;
+  if (read.order === 'reading') return [a, b];
+  if (read.order === 'visual') return [b, a];
+  if (!earlier) return [a, b];
+  const score = (p: [string, string]) => Number(p[0] === earlier[0]) + Number(p[1] === earlier[1]);
+  return score([b, a]) > score([a, b]) ? [b, a] : [a, b];
+}
+
+/**
+ * Close-up reads of «س / ص» options. A page-level read of a small photo confuses similar
+ * letters («ص» → «س»); each option is cut out with its circled label, enlarged and read
+ * at two zoom levels. A letter changes only when both reads agree on the new pair.
+ */
+export async function readLetterPairOptions(
+  raster: Buffer,
+  page: MistralOcrPage,
+  area: Box,
+  earlier: Array<[string, string]>,
+): Promise<Array<[string, string] | null> | null> {
+  const expected = earlier.length;
+  const boxes = optionCellBoxes(page, area, expected, false);
+  if (!boxes) return null;
+  const W = page.dimensions?.width ?? area.x1;
+  const H = page.dimensions?.height ?? area.y1;
+  // The circled label sits beside the text: leave room for it.
+  const padX = Math.max(8, W * 0.07);
+  return Promise.all(
+    boxes.map(async (box, k) => {
+      const neighbours = boxes.filter((o, j) => j !== k && o.y0 < box.y1 && o.y1 > box.y0);
+      const leftLimit = Math.max(
+        0,
+        ...neighbours.filter((o) => o.x1 <= box.x0 + 2).map((o) => (o.x1 + box.x0) / 2),
+      );
+      const rightLimit = Math.min(
+        W,
+        ...neighbours.filter((o) => o.x0 >= box.x1 - 2).map((o) => (o.x0 + box.x1) / 2),
+      );
+      const above = boxes.filter((o) => o.y1 <= box.y0 + 2).map((o) => (o.y1 + box.y0) / 2);
+      const below = boxes.filter((o) => o.y0 >= box.y1 - 2).map((o) => (o.y0 + box.y1) / 2);
+      const padded = {
+        x0: Math.max(leftLimit, box.x0 - padX * 0.5),
+        y0: Math.max(0, box.y0 - 3, ...above),
+        x1: Math.min(rightLimit, box.x1 + padX),
+        y1: Math.min(H, box.y1 + 3, ...below),
+      };
+      const reads = await Promise.all(
+        [4, 5].map(async (scale) => {
+          const crop = await cropForOcr(raster, padded, page, scale, 30, 0);
+          const read = crop ? await ocrImage(crop.jpeg) : null;
+          const parsed = read ? parseLetterPair(read.markdown.replace(/\s+/g, ' ')) : null;
+          return parsed ? orientPair(parsed, earlier[k]) : null;
+        }),
+      );
+      if (!reads[0] || !reads[1]) return null;
+      if (reads[0][0] !== reads[1][0] || reads[0][1] !== reads[1][1]) return null;
+      return reads[1];
+    }),
+  );
+}
+
+/** Earlier texts replaced by close-up reads; null when nothing is trustworthy or changed. */
+export function mergeLetterPairReads(
+  earlier: Array<[string, string]>,
+  reads: Array<[string, string] | null>,
+): Array<[string, string]> | null {
+  if (reads.length !== earlier.length) return null;
+  let changed = false;
+  const merged = earlier.map((pair, i) => {
+    const read = reads[i];
+    if (!read) return pair;
+    if (read[0] === pair[0] && read[1] === pair[1]) return pair;
+    // Another pair altogether is a misread of the crop, not a fix of one letter.
+    const shared = Number(read[0] === pair[0]) + Number(read[1] === pair[1]);
+    const sameSet = [...read].sort().join() === [...pair].sort().join();
+    if (shared === 0 && !sameSet) return pair;
+    changed = true;
+    return read;
+  });
+  if (!changed) return null;
+  const keys = merged.map((p) => p.join('/'));
+  // A read that makes options identical lost information.
+  if (new Set(keys).size < keys.length) return null;
+  return merged;
+}
+
+async function rereadLetterPairs(
+  q: MistralExtractedQuestion,
+  earlier: Array<[string, string]>,
+  stems: StemRef[],
+  i: number,
+  rasters: Map<number, PageRaster>,
+): Promise<MistralExtractedQuestion> {
+  const stem = stems[i];
+  if (!stem) return q;
+  const options = q.options ?? [];
+  const nextTop =
+    stems
+      .slice(i + 1)
+      .filter((s) => s && s.page === stem.page && s.box.y0 > stem.box.y0)
+      .map((s) => s!.box.y0)[0] ?? null;
+  const area = optionArea(
+    stem.page,
+    stem.box,
+    nextTop,
+    options.map((o) => o.text ?? ''),
+  );
+  if (!area) return q;
+  try {
+    const reads = await readLetterPairOptions(
+      rasters.get(stem.page.index)!.buffer,
+      stem.page,
+      area,
+      earlier,
+    );
+    if (!reads) return q;
+    const merged = mergeLetterPairReads(earlier, reads);
+    if (!merged) return q;
+    return {
+      ...q,
+      options: options.map((o, k) => ({ ...o, text: `${merged[k][0]} / ${merged[k][1]}` })),
+    };
+  } catch (error) {
+    logger.warn({ err: error, source_number: q.source_number }, 'letter-pair option re-read failed');
+    return q;
+  }
+}
+
 /**
  * For questions on photographed pages whose options are short symbols, re-reads the
  * options from an enlarged crop and replaces them when the read is complete.
@@ -862,6 +1047,13 @@ export async function refineSymbolOptionsFromRegions(
   const jobs = questions.map(async (q, i) => {
     const options = q.options ?? [];
     if (options.length < 2 || options.some((o) => o.image_id)) return q;
+    const letterPairs = options.map((o) => {
+      const read = parseLetterPair(o.text ?? '');
+      return read ? orientPair(read, null) : null;
+    });
+    if (letterPairs.every((p): p is [string, string] => !!p)) {
+      return rereadLetterPairs(q, letterPairs, stems, i, rasters);
+    }
     if (!options.some((o) => isShortSymbolOption(o.text ?? ''))) {
       return rereadConfusableOptions(q, stems, i, rasters, vocabulary);
     }
@@ -947,6 +1139,14 @@ export async function refineSymbolOptionsFromRegions(
           short_description: 'رسم الاختيار كما في الصفحة',
           image_base64: dataUri,
         }));
+        // A marked answer survives only when the option count is unchanged and the earlier
+        // option at that index carried the very label the rebuilt option gets.
+        const oldAnswer = q.correct_answer_index;
+        const keepAnswer =
+          oldAnswer != null &&
+          images.length === options.length &&
+          cleanOptionLabel(options[oldAnswer]?.label) !== '' &&
+          cleanOptionLabel(options[oldAnswer]?.label) === cleanOptionLabel(labelAt(oldAnswer, scheme));
         return {
           ...q,
           options: images.map((img, k) => ({
@@ -958,9 +1158,9 @@ export async function refineSymbolOptionsFromRegions(
             ...(q.question_images ?? []),
             ...images,
           ] as MistralExtractedQuestion['question_images'],
-          // The old answer index referred to options that were misread.
-          correct_answer_index: null,
-          correct_answer: null,
+          // Otherwise the old answer index referred to options that were misread.
+          correct_answer_index: keepAnswer ? oldAnswer : null,
+          correct_answer: keepAnswer ? labelAt(oldAnswer!, scheme) : null,
         };
       }
       if (!texts) return q;

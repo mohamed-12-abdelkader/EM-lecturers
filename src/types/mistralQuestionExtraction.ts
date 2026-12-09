@@ -269,4 +269,6 @@ export type MistralQuestionExtractionOptions = {
    * لا يغيّر مسار الاستخراج العادي عند auto/undefined
    */
   contentMode?: 'auto' | 'general' | 'reading_passage' | null;
+  /** ملاحظات المعلم من محاولة سابقة (تُحقن في الـ prompt) */
+  userNotes?: string | null;
 };

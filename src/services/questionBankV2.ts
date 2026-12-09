@@ -450,7 +450,7 @@ export class QuestionBankV2Service {
           questionId,
           data.media_type,
           uploaded.secure_url,
-          data.media_name || mediaFile.originalname,
+          (data.media_name || mediaFile.originalname || '').slice(0, 255) || null,
           data.media_size || mediaFile.size,
           userId
         ]

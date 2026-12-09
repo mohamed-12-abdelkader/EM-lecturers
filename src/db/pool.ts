@@ -5,12 +5,19 @@ const connectionString = config.DATABASE_URL.includes('?')
   ? config.DATABASE_URL.split('?')[0]
   : config.DATABASE_URL;
 
+// Keep the pool modest: parallel N+1 queries + nodemon/hot-reload leftovers
+// easily exhaust small Postgres max_connections ("slots reserved for SUPERUSER").
+const envMax = Number(process.env.DB_POOL_MAX);
+const poolMax =
+  Number.isFinite(envMax) && envMax > 0 ? Math.min(Math.floor(envMax), 20) : 10;
+
 const pool = new Pool({
   connectionString: connectionString,
   ssl: { rejectUnauthorized: false },
   connectionTimeoutMillis: 30000,
-  idleTimeoutMillis: 30000,
-  max: 20,
+  idleTimeoutMillis: 10_000,
+  max: poolMax,
+  allowExitOnIdle: true,
   query_timeout: 60000,
   statement_timeout: 60000,
 });

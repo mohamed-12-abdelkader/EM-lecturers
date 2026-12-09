@@ -113,6 +113,24 @@ describe('validateExtractedQuestions', () => {
     expect(out[1].review_reasons).toContain('image_shared_with_other_question');
   });
 
+  it('does not flag a figure shared by the parts of one multi-part question', () => {
+    const shared = { image_id: 'f9.jpeg', image_url: 'u', image_type: 'question_figure' };
+    const a: ValidatableQuestion = {
+      number: 1,
+      source_number: '35-1',
+      question_text: 'سؤال أ عن الشكل',
+      question_images: [shared],
+    };
+    const b: ValidatableQuestion = {
+      number: 2,
+      source_number: '35-2',
+      question_text: 'سؤال ب عن الشكل',
+      question_images: [shared],
+    };
+    const out = validateExtractedQuestions([a, b], { expectImageUrls: true });
+    expect(out.every((q) => !q.review_reasons.includes('image_shared_with_other_question'))).toBe(true);
+  });
+
   it('flags answer index outside options and low confidence', () => {
     const q = { ...textQ(1, 'سؤال إجابته خارج النطاق'), correct_answer_index: 7, confidence: 0.3 };
     const out = validateExtractedQuestions([q], { expectImageUrls: true });

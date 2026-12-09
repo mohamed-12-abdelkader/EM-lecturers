@@ -21,14 +21,14 @@ export interface EnrollmentAccess {
 export interface AccessCheckResult {
   hasAccess: boolean;
   message?: string;
-  reason?: 'not_enrolled' | 'expired' | 'suspended' | 'blocked' | 'not_active';
+  reason?: 'not_enrolled' | 'expired' | 'suspended' | 'blocked' | 'not_active' | 'wrong_grade';
 }
 
 /**
  * Service للتحكم في الوصول إلى محتوى المقرر الدراسي
  */
 export class CourseAccessService {
-  /** كورس مجاني — المحتوى متاح لأي طالب مسجّل دخول بدون enrollment */
+  /** كورس مجاني (للتسعير/الـ UI) — الوصول للمحتوى ما زال يحتاج enrollment */
   static async isFreePublicCourse(courseId: number): Promise<boolean> {
     const result = await pool.query(
       `SELECT COALESCE(is_free, FALSE) AS is_free FROM courses WHERE id = $1 LIMIT 1`,
@@ -38,13 +38,42 @@ export class CourseAccessService {
   }
 
   /**
+   * هل صفوف الطالب تطابق صفوف الكورس؟
+   * - إن وُجدت صفوف في course_grades: يكفي تطابق واحد
+   * - وإلا إن وُجد courses.grade_id: يجب أن يملكه الطالب
+   * - كورس بدون أي صف (قديم): مسموح بعد الاشتراك
+   */
+  static async studentMatchesCourseGrade(studentId: number, courseId: number): Promise<boolean> {
+    const res = await pool.query(
+      `SELECT
+         EXISTS (
+           SELECT 1
+           FROM course_grades cg
+           JOIN user_grades ug ON ug.grade_id = cg.grade_id AND ug.user_id = $1
+           WHERE cg.course_id = $2
+         ) AS matched_multi,
+         EXISTS (SELECT 1 FROM course_grades cg WHERE cg.course_id = $2) AS has_multi,
+         c.grade_id,
+         EXISTS (
+           SELECT 1 FROM user_grades ug
+           WHERE ug.user_id = $1 AND ug.grade_id = c.grade_id
+         ) AS matched_single
+       FROM courses c
+       WHERE c.id = $2`,
+      [studentId, courseId],
+    );
+    if (!res.rowCount) return false;
+    const row = res.rows[0];
+    if (row.has_multi) return row.matched_multi === true;
+    if (row.grade_id != null) return row.matched_single === true;
+    return true;
+  }
+
+  /**
    * التحقق من صلاحية الطالب للوصول إلى محتوى المقرر
+   * الكورس المجاني يحتاج اشتراك (enrollment) مثل المدفوع — بدون كود تفعيل.
    */
   static async checkStudentAccess(studentId: number, courseId: number): Promise<AccessCheckResult> {
-    if (await this.isFreePublicCourse(courseId)) {
-      return { hasAccess: true };
-    }
-
     // جلب معلومات التسجيل
     const enrollmentResult = await pool.query<EnrollmentAccess>(
       `SELECT 

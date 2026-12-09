@@ -2,6 +2,10 @@ import axios, { AxiosInstance } from 'axios';
 import crypto from 'node:crypto';
 import { whatsappConfig } from '../config/whatsapp';
 import { HttpError } from '../../../utils';
+import { resolveOutboundTo } from './whatsappContact';
+
+export { normalizePhone } from './whatsappContact';
+
 
 export interface GatewaySession {
   id: string;
@@ -27,42 +31,6 @@ function getClient(): AxiosInstance {
     throw new HttpError(503, 'WhatsApp gateway is not configured (WHATSAPP_API_KEY).');
   }
   return createClient();
-}
-
-/** Normalize phone to WhatsApp digits (E.164 without +). */
-export function normalizePhone(phone: string): string {
-  let digits = phone.replace(/[^0-9]/g, '');
-
-  if (digits.startsWith('00')) {
-    digits = digits.slice(2);
-  }
-
-  if (
-    digits.startsWith('966') ||
-    digits.startsWith('20') ||
-    digits.startsWith('971') ||
-    digits.startsWith('973') ||
-    digits.startsWith('965') ||
-    digits.startsWith('974')
-  ) {
-    return digits;
-  }
-
-  if (digits.startsWith('05') && digits.length === 10) {
-    return `966${digits.slice(1)}`;
-  }
-  if (digits.startsWith('5') && digits.length === 9) {
-    return `966${digits}`;
-  }
-
-  if (digits.startsWith('01') && digits.length === 11) {
-    return `20${digits.slice(1)}`;
-  }
-  if (/^1[0125]\d{8}$/.test(digits)) {
-    return `20${digits}`;
-  }
-
-  return digits;
 }
 
 export function isWhatsAppConfigured(): boolean {
@@ -111,7 +79,7 @@ export async function sendMessage(params: {
 }): Promise<unknown> {
   const payload: Record<string, unknown> = {
     session_id: params.sessionId,
-    to: normalizePhone(params.to),
+    to: resolveOutboundTo(params.to),
     metadata: params.metadata ?? {},
   };
   if (params.body != null && params.body !== '') {

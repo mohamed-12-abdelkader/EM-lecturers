@@ -14,6 +14,7 @@ import {
   normalizeAnswersReleaseMode,
   normalizeQuestionDisplayMode,
   orderItemsByIds,
+  freezeSubmittedAttemptQuestionIds,
   parseSelectedQuestionIds,
   resolveAttemptQuestionIds,
   selectAttemptQuestions,
@@ -137,17 +138,17 @@ export class CourseLevelExamsService {
       }
       courseId = parsedCourseId;
 
-      const courseRes = await pool.query('SELECT id, teacher_id FROM courses WHERE id = $1', [
+    const courseRes = await pool.query('SELECT id, teacher_id FROM courses WHERE id = $1', [
         courseId,
-      ]);
+    ]);
 
-      if (!courseRes.rowCount) {
-        throw new HttpError(404, 'Course not found');
-      }
+    if (!courseRes.rowCount) {
+      throw new HttpError(404, 'Course not found');
+    }
 
-      const course = courseRes.rows[0];
-      if (requester.role === 'teacher' && course.teacher_id !== requester.id) {
-        throw new HttpError(403, 'You are not allowed to create exams for this course');
+    const course = courseRes.rows[0];
+    if (requester.role === 'teacher' && course.teacher_id !== requester.id) {
+      throw new HttpError(403, 'You are not allowed to create exams for this course');
       }
       teacherId = Number(course.teacher_id);
     }
@@ -292,20 +293,30 @@ export class CourseLevelExamsService {
       [courseId],
     );
 
-    const mapped = await Promise.all(
-      result.rows.map(async (row) => {
-        const enriched = await this.enrichExamAudienceFields(row);
-        return {
-          ...enriched,
-          configuredQuestionsCount: row.questions_count,
-          actualQuestionsCount: row.actual_questions_count,
-          duration_unlimited: isDurationUnlimited(row.duration_minutes),
-          durationUnlimited: isDurationUnlimited(row.duration_minutes),
-          availability_status: getStudentExamAvailability(courseLevelExamAvailabilityInput(row)),
-        };
-      }),
+    const groupIdsByExam = await CourseGroupAccessService.getExamGroupIdsMap(
+      result.rows.map((row) => Number(row.id)),
     );
-    return mapped;
+
+    return result.rows.map((row) => {
+      const groupIds = groupIdsByExam.get(Number(row.id)) || [];
+      const enriched = {
+        ...row,
+        timing_mode: row.timing_mode ?? null,
+        timingMode: row.timing_mode ?? null,
+        audience_type: row.audience_type || 'all',
+        audienceType: row.audience_type || 'all',
+        group_ids: groupIds,
+        groupIds,
+      };
+      return {
+        ...enriched,
+        configuredQuestionsCount: row.questions_count,
+        actualQuestionsCount: row.actual_questions_count,
+        duration_unlimited: isDurationUnlimited(row.duration_minutes),
+        durationUnlimited: isDurationUnlimited(row.duration_minutes),
+        availability_status: getStudentExamAvailability(courseLevelExamAvailabilityInput(row)),
+      };
+    });
   }
 
   static async getExamsByTeacher(
@@ -672,15 +683,15 @@ export class CourseLevelExamsService {
     let updatedExam = exam;
     if (updates.length > 0) {
       // Do not rewrite in-progress attempt_expire_at when settings change.
-      updates.push(`updated_at = NOW()`);
-      values.push(examId);
+    updates.push(`updated_at = NOW()`);
+    values.push(examId);
 
-      const query = `UPDATE course_level_exams 
-                     SET ${updates.join(', ')} 
-                     WHERE id = $${paramIndex} 
-                     RETURNING *`;
+    const query = `UPDATE course_level_exams 
+                   SET ${updates.join(', ')} 
+                   WHERE id = $${paramIndex} 
+                   RETURNING *`;
 
-      const result = await pool.query(query, values);
+    const result = await pool.query(query, values);
       updatedExam = result.rows[0];
     } else if (!audienceRequested) {
       return await this.enrichExamAudienceFields(exam);
@@ -1081,15 +1092,17 @@ export class CourseLevelExamsService {
     );
     const totals = await EssayReviewService.recomputeCourseAttempt(attempt.id);
 
+    const lockedQuestionIds = questions.map((q) => Number(q.id)).filter((id) => id > 0);
     const finalized = await pool.query(
       `UPDATE course_level_exam_attempts
        SET status = 'submitted',
            submitted_at = NOW(),
            total_grade = $1,
            obtained_grade = $2,
-           timed_out = $3
-       WHERE id = $4 AND status = 'in_progress'`,
-      [totals.max, totals.obtained, !!options.timedOut, attempt.id],
+           timed_out = $3,
+           selected_question_ids = $4::int[]
+       WHERE id = $5 AND status = 'in_progress'`,
+      [totals.max, totals.obtained, !!options.timedOut, lockedQuestionIds, attempt.id],
     );
     if ((finalized.rowCount ?? 0) > 0) {
       try {
@@ -1125,33 +1138,10 @@ export class CourseLevelExamsService {
     ]);
     const finalAttempt = refreshed.rows[0] || stored;
 
-    const mcqWrong = showAnswers
-      ? graded.results
-          .filter((r) => !r.isCorrect)
-          .map((r) => {
-            const question = questions.find((q) => q.id === r.questionId);
-            if (String(question?.type || '').toUpperCase() === 'ESSAY') return null;
-            return {
-              questionId: r.questionId,
-              questionText: question?.question_text,
-              questionImage: question?.question_image,
-              type: question?.type,
-              correctAnswer: r.correctAnswer,
-              correctAnswers: r.correctAnswers,
-              correctAnswer2: r.correctAnswers[1] ?? null,
-              yourAnswer: r.selectedAnswer,
-              optionA: question?.option_a,
-              optionB: question?.option_b,
-              optionC: question?.option_c,
-              optionD: question?.option_d,
-            };
-          })
-          .filter((row): row is NonNullable<typeof row> => row != null)
+    // Same builder as attempt-report so submit and refresh never diverge.
+    const wrongQuestions = showAnswers
+      ? await this.fetchWrongQuestionsForAttempt(attempt.id)
       : [];
-    const essayWrong = showAnswers
-      ? await EssayReviewService.listIncorrectCourseEssays(attempt.id)
-      : [];
-    const wrongQuestions = [...mcqWrong, ...essayWrong];
 
     await this.maybeAwardCourseExamScorePoints(
       exam,
@@ -1869,7 +1859,7 @@ export class CourseLevelExamsService {
     return this.finalizeInProgressAttempt(exam, row, studentId, [], { timedOut: true });
   }
 
-  /** كورس مجاني أو طالب مشترك — يمنع 403 على الكورسات المجانية بدون enrollment */
+  /** طالب مشترك في الكورس (مجاني أو مدفوع) — المحتوى مش مفتوح بدون enrollment */
   private static async assertStudentCanAccessCourse(courseId: number, studentId: number) {
     const access = await CourseAccessService.checkStudentAccess(studentId, courseId);
     if (!access.hasAccess) {
@@ -2987,11 +2977,11 @@ export class CourseLevelExamsService {
 
     const nextAttemptNumber = Number(attemptsRes.rows[0]?.last_attempt_number || 0) + 1;
     const allQuestionsRes = await pool.query(
-      `SELECT * FROM course_level_exam_questions
-       WHERE exam_id = $1
+        `SELECT * FROM course_level_exam_questions
+         WHERE exam_id = $1
        ORDER BY created_at ASC, id ASC`,
-      [examId],
-    );
+        [examId],
+      );
     const selectedQuestionIds = selectAttemptQuestions(
       allQuestionsRes.rows.map((q) => q.id),
       exam.questions_count,
@@ -3003,7 +2993,7 @@ export class CourseLevelExamsService {
     const timingMode = normalizeTimingMode(exam.timing_mode);
     const attemptExpireAt = computeAttemptExpireAt({
       startedAt,
-      durationMinutes: exam.duration_minutes,
+        durationMinutes: exam.duration_minutes,
       visibilityEndDate:
         useLateAccess && availability === 'expired' ? null : exam.visibility_end_date,
       timingMode,
@@ -3026,11 +3016,11 @@ export class CourseLevelExamsService {
         }
       }
       const attemptResult = await client.query(
-        `INSERT INTO course_level_exam_attempts (
+      `INSERT INTO course_level_exam_attempts (
           exam_id, student_id, attempt_number, status, started_at,
           selected_question_ids, attempt_expire_at
         ) VALUES ($1, $2, $3, 'in_progress', $4, $5, $6)
-        RETURNING *`,
+      RETURNING *`,
         [examId, studentId, nextAttemptNumber, startedAt, selectedQuestionIds, attemptExpireAt],
       );
       attempt = attemptResult.rows[0];
@@ -3136,10 +3126,10 @@ export class CourseLevelExamsService {
   private static mapCourseQuestionForStudent(q: any) {
     const essay = String(q.type || '').toUpperCase() === 'ESSAY';
     return {
-      id: q.id,
-      type: q.type,
-      questionText: q.question_text,
-      questionImage: q.question_image,
+        id: q.id,
+        type: q.type,
+        questionText: q.question_text,
+        questionImage: q.question_image,
       optionA: essay ? null : q.option_a,
       optionB: essay ? null : q.option_b,
       optionC: essay ? null : q.option_c,
@@ -3295,7 +3285,7 @@ export class CourseLevelExamsService {
       : null;
     const formatted = this.formatQuestionCorrectAnswers(question);
     const unanswered = !yourAnswer;
-    return {
+        return {
       questionId: question.id ?? question.question_id,
       questionText: question.question_text,
       questionImage: question.question_image,
@@ -3321,17 +3311,29 @@ export class CourseLevelExamsService {
     exam: { id?: number; questions_count?: number | null; question_display_mode?: string | null },
     attempt: { student_id?: number; attempt_number?: number; selected_question_ids?: unknown },
     allQuestionIds: number[],
+    options?: { freezeSubmitted?: boolean; answeredIds?: number[] | null },
   ): number[] {
+    const seed = attemptQuestionSeed(
+      Number(exam.id),
+      Number(attempt.student_id || 0),
+      Number(attempt.attempt_number || 1),
+    );
+    if (options?.freezeSubmitted) {
+      return freezeSubmittedAttemptQuestionIds({
+        bankQuestionIds: allQuestionIds,
+        storedIds: parseSelectedQuestionIds(attempt?.selected_question_ids),
+        answeredIds: options.answeredIds,
+        questionsCount: exam.questions_count,
+        mode: exam.question_display_mode ?? 'ordered',
+        seed,
+      });
+    }
     return resolveAttemptQuestionIds({
       bankQuestionIds: allQuestionIds,
       storedIds: parseSelectedQuestionIds(attempt?.selected_question_ids),
       questionsCount: exam.questions_count,
       mode: exam.question_display_mode ?? 'ordered',
-      seed: attemptQuestionSeed(
-        Number(exam.id),
-        Number(attempt.student_id || 0),
-        Number(attempt.attempt_number || 1),
-      ),
+      seed,
     }).questionIds;
   }
 
@@ -3382,11 +3384,6 @@ export class CourseLevelExamsService {
     const questionsWithPassages =
       await TeacherReadingPassagesService.attachPassagesByTeacherQuestionIds(questionsRes.rows);
     const questionsById = new Map(questionsWithPassages.map((q) => [Number(q.id), q]));
-    const questionIds = this.resolveAttemptQuestionIds(
-      { id: attempt.exam_id, questions_count: attempt.questions_count, question_display_mode: attempt.question_display_mode },
-      attempt,
-      questionsWithPassages.map((q) => Number(q.id)),
-    );
     const answersRes = await pool.query(
       `SELECT question_id, selected_answer, is_correct, answer_text, answer_images, ocr_text,
               grading_status, final_score, teacher_note
@@ -3404,17 +3401,40 @@ export class CourseLevelExamsService {
     const answersByQuestion = new Map(
       answersRes.rows.map((row) => [Number(row.question_id), row]),
     );
+    const answeredIds = answersRes.rows.map((row) => Number(row.question_id));
+    // Freeze to the attempt snapshot — never top-up from today's bank / questions_count.
+    const questionIds = this.resolveAttemptQuestionIds(
+      {
+        id: attempt.exam_id,
+        questions_count: attempt.questions_count,
+        question_display_mode: attempt.question_display_mode,
+      },
+      attempt,
+      questionsWithPassages.map((q) => Number(q.id)),
+      { freezeSubmitted: true, answeredIds },
+    );
+    // Legacy attempts with a null selection: persist the frozen set so refresh stays identical.
+    if (!parseSelectedQuestionIds(attempt.selected_question_ids)?.length && questionIds.length) {
+      await pool.query(
+        `UPDATE course_level_exam_attempts
+         SET selected_question_ids = $1::int[]
+         WHERE id = $2 AND status = 'submitted' AND selected_question_ids IS NULL`,
+        [questionIds, attemptId],
+      );
+    }
 
+    // أخطاء الطالب = أسئلة المحاولة اللي اتسجّل عليها is_correct=false (أو بدون إجابة).
+    // مفيش علاقة ببنك الأسئلة/المكتبة بعد ما السؤال اتضاف للامتحان، ومفيش إعادة تصحيح مع الريفرش.
     const mcqWrong = questionIds
       .map((questionId) => {
         const question = questionsById.get(questionId);
         if (!question || String(question.type || '').toUpperCase() === 'ESSAY') return null;
         const answer = answersByQuestion.get(questionId);
-        const selected = answer?.selected_answer
-          ? String(answer.selected_answer).trim().toUpperCase()
-          : null;
-        // Compare against current answer key (not stale stored is_correct)
-        if (this.isCourseMcqAnswerLiveCorrect(question, selected)) return null;
+        if (answer) {
+          if (Boolean(answer.is_correct)) return null;
+          return this.mapCourseWrongQuestion(question, answer);
+        }
+        // ضمن مجموعة المحاولة المجمّدة لكن مفيش صف إجابة = لم يُجَب → خطأ ثابت
         return this.mapCourseWrongQuestion(question, answer);
       })
       .filter((row): row is NonNullable<typeof row> => row != null);
@@ -3496,7 +3516,7 @@ export class CourseLevelExamsService {
       return { ...(await this.buildSubmitResultFromStored(exam, row)), autosaved: false };
     }
     if (isAttemptExpired(row.attempt_expire_at)) {
-      return {
+          return {
         ...(await this.finalizeInProgressAttempt(exam, row, studentId, answers, {
           timedOut: true,
         })),
@@ -3619,25 +3639,19 @@ export class CourseLevelExamsService {
           [options.attemptId, examId, studentId],
         )
       : await pool.query(
-          `SELECT * FROM course_level_exam_attempts
-           WHERE exam_id = $1 AND student_id = $2 AND status = 'submitted'
-           ORDER BY submitted_at DESC
-           LIMIT 1`,
-          [examId, studentId],
-        );
+      `SELECT * FROM course_level_exam_attempts
+       WHERE exam_id = $1 AND student_id = $2 AND status = 'submitted'
+       ORDER BY submitted_at DESC
+       LIMIT 1`,
+      [examId, studentId],
+    );
 
     if (!attemptQuery.rowCount) {
       throw new HttpError(404, 'No completed attempt found for this exam');
     }
 
-    let attempt = attemptQuery.rows[0];
-    // Heal stale is_correct / score when answer keys changed after submit
-    await this.syncAttemptMcqGradingFromCurrentKeys(Number(attempt.id));
-    const refreshedAttempt = await pool.query(
-      `SELECT * FROM course_level_exam_attempts WHERE id = $1`,
-      [attempt.id],
-    );
-    if (refreshedAttempt.rowCount) attempt = refreshedAttempt.rows[0];
+    const attempt = attemptQuery.rows[0];
+    // التقرير يقرأ نتيجة المحاولة كما سُلّمت — لا إعادة تصحيح من مفاتيح حالية عند كل ريفرش.
 
     const now = new Date();
     const release = this.buildAnswerReleaseContext(exam, attempt, now);
@@ -3758,7 +3772,7 @@ export class CourseLevelExamsService {
       throw new HttpError(404, 'لا توجد محاولة مُسلَّمة لهذا الامتحان');
     }
 
-    let attempt = attemptRes.rows[0];
+    const attempt = attemptRes.rows[0];
     const now = new Date();
     const release = this.buildAnswerReleaseContext(exam, attempt, now);
 
@@ -3769,13 +3783,6 @@ export class CourseLevelExamsService {
       );
     }
 
-    await this.syncAttemptMcqGradingFromCurrentKeys(Number(attempt.id));
-    const refreshedAttempt = await pool.query(
-      `SELECT * FROM course_level_exam_attempts WHERE id = $1`,
-      [attempt.id],
-    );
-    if (refreshedAttempt.rowCount) attempt = refreshedAttempt.rows[0];
-
     const allAnswersRes = await pool.query(
       `SELECT a.question_id, a.selected_answer, a.is_correct,
               q.question_text, q.question_image, q.type,
@@ -3784,27 +3791,27 @@ export class CourseLevelExamsService {
        FROM course_level_exam_answers a
        JOIN course_level_exam_questions q ON a.question_id = q.id
        WHERE a.attempt_id = $1
-       ORDER BY q.created_at ASC`,
+       ORDER BY q.created_at ASC, q.id ASC`,
       [attempt.id],
     );
 
     const questions = allAnswersRes.rows.map((row) => {
       const formatted = this.formatQuestionCorrectAnswers(row);
-      const liveCorrect = this.isCourseMcqAnswerLiveCorrect(row, row.selected_answer);
       return {
-        questionId: row.question_id,
-        questionText: row.question_text,
-        questionImage: row.question_image,
-        type: row.type,
-        optionA: row.option_a,
-        optionB: row.option_b,
-        optionC: row.option_c,
-        optionD: row.option_d,
-        yourAnswer: row.selected_answer || null,
+      questionId: row.question_id,
+      questionText: row.question_text,
+      questionImage: row.question_image,
+      type: row.type,
+      optionA: row.option_a,
+      optionB: row.option_b,
+      optionC: row.option_c,
+      optionD: row.option_d,
+      yourAnswer: row.selected_answer || null,
         correctAnswer: formatted.correctAnswer,
         correctAnswer2: formatted.correctAnswer2,
         correctAnswers: formatted.correctAnswers,
-        isCorrect: liveCorrect,
+        // Snapshot من وقت التسليم — مش إعادة تقييم مع كل فتح للتقرير
+        isCorrect: Boolean(row.is_correct),
       };
     });
 
@@ -3973,6 +3980,7 @@ export class CourseLevelExamsService {
         const inProgress = String(a.status || '') === 'in_progress';
         const obtained = inProgress ? null : Number(a.obtained_grade ?? 0);
         const total = Number(a.total_grade ?? 0);
+        const answers = answersByAttempt.get(Number(a.attempt_id)) || new Map();
         const questionIds = this.resolveAttemptQuestionIds(
           exam,
           {
@@ -3981,22 +3989,24 @@ export class CourseLevelExamsService {
             selected_question_ids: a.selected_question_ids,
           },
           allQuestionIds,
+          inProgress
+            ? undefined
+            : { freezeSubmitted: true, answeredIds: [...answers.keys()] },
         );
-        const answers = answersByAttempt.get(Number(a.attempt_id)) || new Map();
         const wrongQuestions: any[] = [];
         let answeredCount = 0;
         if (!inProgress) {
           for (const questionId of questionIds) {
             const question = questionsById.get(questionId);
             if (!question) continue;
+            if (String(question.type || '').toUpperCase() === 'ESSAY') continue;
             const answer = answers.get(questionId);
             const selected = answer?.selected_answer
               ? String(answer.selected_answer).trim().toUpperCase()
               : null;
             if (selected) answeredCount += 1;
-            if (!this.isCourseMcqAnswerLiveCorrect(question, selected)) {
-              wrongQuestions.push(this.mapCourseWrongQuestion(question, answer));
-            }
+            if (answer ? Boolean(answer.is_correct) : false) continue;
+            wrongQuestions.push(this.mapCourseWrongQuestion(question, answer));
           }
         }
         const questionsCount = questionIds.length;
@@ -4007,18 +4017,18 @@ export class CourseLevelExamsService {
 
         return {
           name: a.student_name,
-          studentName: a.student_name,
+        studentName: a.student_name,
           student_id: a.student_id,
           studentId: a.student_id,
           email: a.student_email,
-          studentEmail: a.student_email,
+        studentEmail: a.student_email,
           phone: a.student_phone,
           studentPhone: a.student_phone,
           student_code: a.student_code ?? null,
           studentCode: a.student_code ?? null,
-          attemptId: a.attempt_id,
+        attemptId: a.attempt_id,
           submission_id: a.attempt_id,
-          attemptNumber: a.attempt_number,
+        attemptNumber: a.attempt_number,
           attempt_number: a.attempt_number,
           status: a.status,
           in_progress: inProgress,
@@ -4027,7 +4037,7 @@ export class CourseLevelExamsService {
           max_grade: total,
           obtainedGrade: obtained,
           obtained_grade: obtained,
-          percentage:
+        percentage:
             !inProgress && total > 0
               ? Math.round((Number(a.obtained_grade || 0) / total) * 100 * 100) / 100
               : inProgress
@@ -5334,25 +5344,27 @@ export class CourseLevelExamsService {
 
     return subsRes.rows.map((row) => {
       const inProgress = row.status === 'in_progress';
+      const answers = answersByAttempt.get(Number(row.submission_id)) || new Map();
       const questionIds = this.resolveAttemptQuestionIds(
         exam,
         row,
         allQuestionIds,
+        inProgress ? undefined : { freezeSubmitted: true, answeredIds: [...answers.keys()] },
       );
-      const answers = answersByAttempt.get(Number(row.submission_id)) || new Map();
       const wrong: any[] = [];
       let answeredCount = 0;
       for (const questionId of questionIds) {
         const question = questionsById.get(questionId);
         if (!question) continue;
+        if (String(question.type || '').toUpperCase() === 'ESSAY') continue;
         const answer = answers.get(questionId);
         const selected = answer?.selected_answer
           ? String(answer.selected_answer).trim().toUpperCase()
           : null;
         if (selected) answeredCount += 1;
-        if (!this.isCourseMcqAnswerLiveCorrect(question, selected)) {
-          wrong.push(this.mapCourseWrongQuestion(question, answer));
-        }
+        if (inProgress) continue;
+        if (answer ? Boolean(answer.is_correct) : false) continue;
+        wrong.push(this.mapCourseWrongQuestion(question, answer));
       }
       const questionsCount = questionIds.length;
       const unansweredCount = Math.max(0, questionsCount - answeredCount);

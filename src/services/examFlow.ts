@@ -971,10 +971,10 @@ export class ExamFlowService {
         [opts.examQuestionId, opts.examId],
       );
       if (!qRes.rowCount) {
-        const error: any = new Error('Question not found in this exam');
-        error.status = 404;
-        throw error;
-      }
+      const error: any = new Error('Question not found in this exam');
+      error.status = 404;
+      throw error;
+    }
       const deletedQuestionId = Number(qRes.rows[0].id);
       const deletedQuestionGrade = Number(qRes.rows[0].grade ?? 1) || 1;
 
@@ -1352,19 +1352,19 @@ export class ExamFlowService {
           error.status = 501;
           throw error;
         }
-        try {
-          const result = await pool.query(
-            `UPDATE exam_questions
-             SET correct_answer_index_override = $1
-             WHERE id = $2 AND exam_id = $3
-             RETURNING id`,
+    try {
+      const result = await pool.query(
+        `UPDATE exam_questions
+         SET correct_answer_index_override = $1
+         WHERE id = $2 AND exam_id = $3
+         RETURNING id`,
             [primary, examQuestionId, examId],
-          );
-          if (result.rowCount === 0) {
-            const error: any = new Error('Question not found in this exam');
-            error.status = 404;
-            throw error;
-          }
+      );
+      if (result.rowCount === 0) {
+        const error: any = new Error('Question not found in this exam');
+        error.status = 404;
+        throw error;
+      }
           return { correctAnswers: [primary] };
         } catch (err2: any) {
           if (err2?.message?.includes('correct_answer_index_override')) {
@@ -1737,16 +1737,16 @@ export class ExamFlowService {
     );
 
     try {
-      const insertResult = await pool.query(
-        `INSERT INTO exam_submissions (
-          exam_id, student_id, total_grade, passed, submitted_at,
-          attempt_start_time, attempt_end_time, status, attempt_number,
+    const insertResult = await pool.query(
+      `INSERT INTO exam_submissions (
+        exam_id, student_id, total_grade, passed, submitted_at,
+        attempt_start_time, attempt_end_time, status, attempt_number,
           time_limit_minutes, attempt_expire_at, is_late, selected_question_ids, timed_out
-        ) VALUES (
-          $1, $2, NULL, NULL, NULL,
-          $3, NULL, 'in_progress', $4,
+      ) VALUES (
+        $1, $2, NULL, NULL, NULL,
+        $3, NULL, 'in_progress', $4,
           $5, $6, FALSE, $7, FALSE
-        ) RETURNING *`,
+      ) RETURNING *`,
         [
           exam.id,
           studentId,
@@ -1865,7 +1865,7 @@ export class ExamFlowService {
 
   static async submitAttempt({
     examId,
-    studentId,
+      studentId,
     answers,
     essayDrafts,
     attemptId,
@@ -2190,7 +2190,7 @@ export class ExamFlowService {
         };
         if (answered) answeredSubIds.add(Number(row.submission_id));
         if (answered && row.is_correct) {
-          bucket.totalResponses += 1;
+        bucket.totalResponses += 1;
           bucket.correctCount += 1;
           bucket.correctStudents.push(student);
         } else if (answered) {
@@ -3118,7 +3118,7 @@ export class ExamFlowService {
       if (row.choice_id) {
         const isCorrect = hasAnyOverride
           ? overrideIndices.includes(question.choices.length)
-          : !!row.is_correct;
+            : !!row.is_correct;
         question.choices.push({
           id: row.choice_id,
           text: row.choice_text,
@@ -3576,40 +3576,40 @@ export class ExamFlowService {
     let res;
     try {
       res = await pool.query(
-        `SELECT 
-          ea.question_id as exam_question_id,
-          eq.question_text,
-          eq.image,
+      `SELECT 
+        ea.question_id as exam_question_id,
+        eq.question_text,
+        eq.image,
           COALESCE(eq.question_kind, 'mcq') AS question_kind,
-          q.text as bank_text,
-          q.image as bank_image,
-          q2.question_text as bank_text_v2,
-          qm.media_url as bank_image_v2,
-          ea.selected_choice_id,
-          ea.is_correct,
-          selected_choice.text as selected_choice_text,
-          selected_opt.text_content as selected_choice_text_v2,
-          correct_choice.id as correct_choice_id,
-          correct_choice.text as correct_choice_text,
-          correct_opt.id as correct_choice_id_v2,
-          correct_opt.text_content as correct_choice_text_v2
-         FROM exam_answers ea
-         JOIN exam_questions eq ON ea.question_id = eq.id
-         LEFT JOIN questions q ON eq.question_id = q.id
-         LEFT JOIN question_choices selected_choice ON selected_choice.id = ea.selected_choice_id
-         LEFT JOIN question_choices correct_choice 
-           ON correct_choice.question_id = eq.question_id AND correct_choice.is_correct = true
-         LEFT JOIN questions_v2 q2 ON eq.question_id_v2 = q2.id
-         LEFT JOIN question_media qm ON q2.id = qm.question_id
-         LEFT JOIN question_options selected_opt ON selected_opt.id = ea.selected_choice_id
-         LEFT JOIN question_options correct_opt
-           ON correct_opt.question_id = q2.id
-          AND correct_opt.option_index = q2.correct_answer_index
-         WHERE ea.submission_id = $1
+        q.text as bank_text,
+        q.image as bank_image,
+        q2.question_text as bank_text_v2,
+        qm.media_url as bank_image_v2,
+        ea.selected_choice_id,
+        ea.is_correct,
+        selected_choice.text as selected_choice_text,
+        selected_opt.text_content as selected_choice_text_v2,
+        correct_choice.id as correct_choice_id,
+        correct_choice.text as correct_choice_text,
+        correct_opt.id as correct_choice_id_v2,
+        correct_opt.text_content as correct_choice_text_v2
+       FROM exam_answers ea
+       JOIN exam_questions eq ON ea.question_id = eq.id
+       LEFT JOIN questions q ON eq.question_id = q.id
+       LEFT JOIN question_choices selected_choice ON selected_choice.id = ea.selected_choice_id
+       LEFT JOIN question_choices correct_choice 
+         ON correct_choice.question_id = eq.question_id AND correct_choice.is_correct = true
+       LEFT JOIN questions_v2 q2 ON eq.question_id_v2 = q2.id
+       LEFT JOIN question_media qm ON q2.id = qm.question_id
+       LEFT JOIN question_options selected_opt ON selected_opt.id = ea.selected_choice_id
+       LEFT JOIN question_options correct_opt
+         ON correct_opt.question_id = q2.id
+        AND correct_opt.option_index = q2.correct_answer_index
+       WHERE ea.submission_id = $1
            AND COALESCE(eq.question_kind, 'mcq') <> 'essay'
-         ORDER BY ea.question_id`,
-        [attemptId],
-      );
+       ORDER BY ea.question_id`,
+      [attemptId],
+    );
     } catch {
       res = await pool.query(
         `SELECT 
@@ -3730,7 +3730,7 @@ export class ExamFlowService {
 
     const submissionIds = subsRes.rows.map((r) => Number(r.submission_id));
     const answersRes = await pool.query(
-      `SELECT
+      `SELECT 
         ea.submission_id,
         ea.question_id as exam_question_id,
         ea.selected_choice_id,
@@ -3793,9 +3793,9 @@ export class ExamFlowService {
           questionText: question.question_text || null,
           questionImage: question.question_image || null,
           unanswered: !answered,
-          correctChoice:
-            correctId != null || correctText ? { id: correctId, text: correctText } : null,
-          yourChoice: {
+        correctChoice:
+          correctId != null || correctText ? { id: correctId, text: correctText } : null,
+        yourChoice: {
             id: choiceId,
             text: selectedText,
           },

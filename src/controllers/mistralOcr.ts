@@ -13,7 +13,10 @@ import {
   MistralQuestionExtractionSchema,
   parseQuestionExtractionImportPayload,
 } from '../types/mistralQuestionExtraction';
-import { normalizeExtractionContentMode } from '../prompts/mistralQuestionExtraction.prompt';
+import {
+  normalizeExtractionContentMode,
+  sanitizeExtractionUserNotes,
+} from '../prompts/mistralQuestionExtraction.prompt';
 
 export const router = Router();
 
@@ -182,6 +185,7 @@ function parseExtractionOptions(req: Request) {
     endPage: parseOptionalInt(req.body.end_page ?? req.query.end_page),
     subject,
     contentMode,
+    userNotes: sanitizeExtractionUserNotes(req.body.extraction_notes ?? req.query.extraction_notes),
   };
 }
 
@@ -262,6 +266,7 @@ router.post(
         endPage: options.endPage,
         subject: options.subject,
         contentMode: options.contentMode,
+        userNotes: options.userNotes,
       });
       return res.json({ success: true, data });
     } catch (error) {

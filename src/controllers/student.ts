@@ -631,7 +631,6 @@ router.get(
            OR (c.grade_id = ANY($3::int[]) AND NOT EXISTS (
              SELECT 1 FROM course_grades cg2 WHERE cg2.course_id = c.id
            ))
-           OR c.grade_id IS NULL
          )
        ORDER BY c.created_at DESC`,
       [studentId, tenant.owner_user_id, studentGradeIds],
@@ -652,7 +651,7 @@ router.get(
           }
         : null,
       is_enrolled: Boolean(course.is_enrolled),
-      access_status: course.is_free || course.is_enrolled ? 'open' : 'locked',
+      access_status: course.is_enrolled ? 'open' : 'locked',
       created_at: course.created_at,
     }));
 

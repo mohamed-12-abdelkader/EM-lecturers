@@ -140,6 +140,143 @@ export function collectOptionItems(page: MistralOcrPage): OptionItem[] {
   return items;
 }
 
+/** «① (س) فقط» / «1) (أ)، (ج)» → «(س) فقط» / «(أ)، (ج)». */
+export function stripPrintedChoiceIndex(text: string): string {
+  return String(text ?? '')
+    .replace(/^[①-⑳⓪ⓐ-ⓩ]\s*/, '')
+    .replace(/^[0-9٠-٩]{1,2}\s*[).:\-]\s*/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * A choice whose whole text is bracketed letters/digits, optionally with «فقط».
+ * «(س) فقط»، «(أ)، (ج)»، «(١)، (٢) فقط». Not a normal sentence.
+ */
+export function isParentheticalChoice(text: string): boolean {
+  const raw = stripPrintedChoiceIndex(text);
+  if (!raw || raw.length > 40) return false;
+  const body = raw.replace(/فقط/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!body || /[ء-ي]{2,}/u.test(body)) return false;
+  const parts = body.split(/\s*[،,]\s*/).filter(Boolean);
+  if (parts.length < 1 || parts.length > 4) return false;
+  return parts.every((part) => /^\(\s*[0-9٠-٩أ-ي]\s*\)$/u.test(part));
+}
+
+function parentheticalKey(text: string): string {
+  return stripPrintedChoiceIndex(text)
+    .replace(/فقط/g, '')
+    .replace(/[()[\]\s،,]/g, '')
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+}
+
+/** «فقط (س)» → «(س) فقط». Does not reverse the letters. */
+function normalizeParentheticalChoice(text: string): string {
+  let t = stripPrintedChoiceIndex(text);
+  const leading = t.match(/^فقط\s+(.+)$/u);
+  if (leading) t = `${leading[1].trim()} فقط`;
+  return t.replace(/,/g, '،').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * The model rewrites symbol choices: «(س)، (ص)» becomes «(أ)، (ب)», and «(١)، (٢) فقط»
+ * becomes a permutation of أ/ب/ج/د. When OCR still has the printed lines under the
+ * question, those lines replace the model's text. The model's picked answer is cleared
+ * because it pointed at the rewritten text.
+ */
+function parentheticalLines(page: MistralOcrPage): OptionItem[] {
+  const items: OptionItem[] = [];
+  (page.blocks ?? []).forEach((block, bi) => {
+    if (block.type === 'image' || block.type === 'table') return;
+    const box = blockBox(block);
+    if (!box) return;
+    const lines = String(block.content ?? '')
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const height = box.y1 - box.y0;
+    lines.forEach((line, li) => {
+      if (!isParentheticalChoice(line)) return;
+      const y0 = lines.length > 1 ? box.y0 + (li * height) / lines.length : box.y0;
+      const y1 = lines.length > 1 ? box.y0 + ((li + 1) * height) / lines.length : box.y1;
+      items.push({
+        page: page.index,
+        text: line,
+        box: { x0: box.x0, y0, x1: box.x1, y1 },
+        inlineIndex: 0,
+        blockId: `${page.index}:${bi}:${li}`,
+        ocrLabel: null,
+        positioned: true,
+      });
+    });
+  });
+  return items;
+}
+
+export function restoreParentheticalOptions(
+  questions: MistralExtractedQuestion[],
+  ocr: MistralOcrResult,
+): MistralExtractedQuestion[] {
+  return questions.map((q, qi) => {
+    const options = q.options ?? [];
+    if (options.some((o) => o.image_id)) return q;
+    const modelTexts = options.map((o) => String(o.text ?? '').trim()).filter(Boolean);
+    const modelIsSymbols =
+      modelTexts.length === 0 || modelTexts.every((text) => isParentheticalChoice(text));
+    if (!modelIsSymbols) return q;
+
+    let band: OptionItem[] | null = null;
+    for (const page of ocr.pages) {
+      const top = stemBottom(page, q);
+      if (top == null) continue;
+      const lineH = lineHeight(page);
+      const nextTop = questions.slice(qi + 1).reduce<number | null>((found, next) => {
+        if (found != null) return found;
+        const y = stemBottom(page, next);
+        return y != null && y > top ? y : null;
+      }, null);
+      const lines = parentheticalLines(page).filter((item) => {
+        const y = (item.box.y0 + item.box.y1) / 2;
+        if (y < top - lineH) return false;
+        if (nextTop != null && y >= nextTop - lineH * 0.3) return false;
+        return true;
+      });
+      if (lines.length >= 2 && lines.length <= 5) {
+        band = lines;
+        break;
+      }
+    }
+    if (!band) return q;
+
+    const printed = [...band].sort((a, b) => a.box.y0 - b.box.y0 || b.box.x0 - a.box.x0);
+    const seen = new Set<string>();
+    const unique = printed.filter((item) => {
+      const key = parentheticalKey(item.text);
+      if (!key || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    if (unique.length < 2 || unique.length > 5) return q;
+
+    const modelKeys = new Set(modelTexts.map(parentheticalKey));
+    const same =
+      modelKeys.size === unique.length && unique.every((item) => modelKeys.has(parentheticalKey(item.text)));
+    if (same) return q;
+
+    const scheme = detectLabelScheme(options.map((o) => o.label)) ?? 'arabic';
+    const restored = unique.map((item, i) => ({
+      label: labelAt(i, scheme),
+      text: normalizeParentheticalChoice(item.text),
+    }));
+    return {
+      ...q,
+      options: restored,
+      correct_answer_index: null,
+      correct_answer: null,
+    };
+  });
+}
+
 /** Comparable form: no diacritics/tatweel, one alef form, western digits, no brackets. */
 export function normalizeForMatch(text: string): string {
   return String(text ?? '')
@@ -422,6 +559,31 @@ function resolveOrder(
   return { ...best, ordered: printedOrder(best.matches, best.lineH, rtl) };
 }
 
+/**
+ * Own OCR box of each text option (index = option index), when every option is matched to
+ * a positioned item on one page and no two options share a box. Null per question else.
+ */
+export function locateQuestionOptionBoxes(
+  questions: MistralExtractedQuestion[],
+  ocr: MistralOcrResult,
+): Array<{ page: number; boxes: Box[] } | null> {
+  const pages = pagesWithItems(ocr);
+  return questions.map((q) => {
+    const options = q.options ?? [];
+    if (options.length < 2 || options.some((o) => o.image_id)) return null;
+    const best = resolveOrder(q, pages);
+    if (!best || best.matches.length !== options.length) return null;
+    if (best.matches.some((m) => !m.item.positioned)) return null;
+    if (new Set(best.matches.map((m) => m.item.page)).size !== 1) return null;
+    const boxes: Box[] = [];
+    for (const m of best.matches) boxes[m.optIndex] = m.item.box;
+    if (boxes.length !== options.length || boxes.some((b) => !b)) return null;
+    const keys = new Set(boxes.map((b) => `${b.x0}|${b.y0}|${b.x1}|${b.y1}`));
+    if (keys.size !== boxes.length) return null;
+    return { page: best.matches[0].item.page, boxes };
+  });
+}
+
 /** True when every option of the question was placed from OCR positions. */
 export function optionsArePositioned(q: MistralExtractedQuestion, ocr: MistralOcrResult): boolean {
   const options = q.options ?? [];
@@ -439,7 +601,7 @@ export function applyPrintedOptionOrder(
 ): MistralExtractedQuestion[] {
   const pages = pagesWithItems(ocr);
 
-  return questions.map((q) => {
+  return restoreParentheticalOptions(questions, ocr).map((q) => {
     const options = q.options ?? [];
     const rtlQuestion = ARABIC_LETTER.test(q.question_text ?? '');
     if (options.length < 2 || options.some((o) => o.image_id)) {

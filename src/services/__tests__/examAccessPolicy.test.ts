@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 
 import {
   canStudentStartExam,
+  freezeSubmittedAttemptQuestionIds,
   getStudentExamAvailability,
+  resolveAttemptQuestionIds,
   selectAttemptQuestions,
   shouldListExamForStudent,
 } from '../examAccessPolicy';
@@ -120,5 +122,69 @@ describe('selectAttemptQuestions', () => {
   it('reuses stored ids for resume by returning them unchanged when already selected', () => {
     const stored = [15, 11, 13];
     expect(selectAttemptQuestions(stored, stored.length, 'ordered')).toEqual(stored);
+  });
+});
+
+describe('freezeSubmittedAttemptQuestionIds', () => {
+  const bank = [1, 2, 3, 4, 5, 6, 7, 8];
+
+  it('keeps the stored attempt set when the bank later grows', () => {
+    const stored = [1, 2, 3, 4];
+    // Live resolve would expand to questions_count=8 and invent new wrong items.
+    expect(
+      resolveAttemptQuestionIds({
+        bankQuestionIds: bank,
+        storedIds: stored,
+        questionsCount: 8,
+        mode: 'ordered',
+        seed: 'exam:1:1',
+      }).questionIds,
+    ).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+
+    expect(
+      freezeSubmittedAttemptQuestionIds({
+        bankQuestionIds: bank,
+        storedIds: stored,
+        questionsCount: 8,
+        mode: 'ordered',
+        seed: 'exam:1:1',
+      }),
+    ).toEqual([1, 2, 3, 4]);
+  });
+
+  it('does not trim a stored set when questions_count shrinks', () => {
+    expect(
+      freezeSubmittedAttemptQuestionIds({
+        bankQuestionIds: bank,
+        storedIds: [2, 4, 6, 8],
+        questionsCount: 2,
+        mode: 'ordered',
+        seed: 'exam:1:1',
+      }),
+    ).toEqual([2, 4, 6, 8]);
+  });
+
+  it('falls back to answer rows when selected_question_ids is missing', () => {
+    expect(
+      freezeSubmittedAttemptQuestionIds({
+        bankQuestionIds: bank,
+        storedIds: null,
+        answeredIds: [8, 3, 3, 5],
+        questionsCount: 8,
+        mode: 'ordered',
+        seed: 'exam:1:1',
+      }),
+    ).toEqual([8, 3, 5]);
+  });
+
+  it('drops deleted bank ids but keeps the rest of the stored order', () => {
+    expect(
+      freezeSubmittedAttemptQuestionIds({
+        bankQuestionIds: [1, 3, 5],
+        storedIds: [1, 2, 3, 4, 5],
+        questionsCount: 5,
+        mode: 'ordered',
+      }),
+    ).toEqual([1, 3, 5]);
   });
 });

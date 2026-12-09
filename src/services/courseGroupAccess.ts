@@ -355,6 +355,28 @@ export class CourseGroupAccessService {
     return r.rows.map((row) => row.group_id);
   }
 
+  /** One query for many exams — avoids Promise.all connection storms. */
+  static async getExamGroupIdsMap(examIds: number[]): Promise<Map<number, number[]>> {
+    const unique = [...new Set(examIds.map(Number).filter((id) => Number.isInteger(id) && id > 0))];
+    const map = new Map<number, number[]>();
+    for (const id of unique) map.set(id, []);
+    if (!unique.length) return map;
+
+    const r = await pool.query<{ exam_id: number; group_id: number }>(
+      `SELECT exam_id, group_id
+       FROM course_level_exam_groups
+       WHERE exam_id = ANY($1::int[])
+       ORDER BY exam_id, group_id`,
+      [unique],
+    );
+    for (const row of r.rows) {
+      const list = map.get(Number(row.exam_id));
+      if (list) list.push(Number(row.group_id));
+      else map.set(Number(row.exam_id), [Number(row.group_id)]);
+    }
+    return map;
+  }
+
   static async setExamAudience(
     examId: number,
     teacherId: number,

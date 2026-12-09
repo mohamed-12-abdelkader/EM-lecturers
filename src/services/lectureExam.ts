@@ -1,11 +1,11 @@
 import pool from '../db/pool';
 
-/** كورس مجاني أو طالب مسجّل — بدون اشتراك إلزامي للكورسات المجانية */
+/** طالب مشترك في الكورس — المجاني والمدفوع بنفس شرط الـ enrollment */
 const studentCourseAccessSql = (studentParam: string) =>
-  `(COALESCE(c.is_free, FALSE) = TRUE OR EXISTS (
+  `EXISTS (
     SELECT 1 FROM enrollments en_access
     WHERE en_access.course_id = c.id AND en_access.user_id = ${studentParam}
-  ))`;
+  )`;
 
 /**
  * قفل المحاضرات التالية يُطبَّق فقط عندما:

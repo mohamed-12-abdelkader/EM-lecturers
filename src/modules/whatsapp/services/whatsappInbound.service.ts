@@ -1,9 +1,7 @@
 import crypto from 'node:crypto';
 import pool from '../../../db/pool';
-import {
-  normalizePhone,
-  verifyWebhookSignature,
-} from '../gateway/whatsappGatewayClient';
+import { verifyWebhookSignature } from '../gateway/whatsappGatewayClient';
+import { resolveWhatsAppContact } from '../gateway/whatsappContact';
 import { SessionPoolService } from '../routing/sessionPool.service';
 import { dispatchInbound } from '../automations/registry';
 import { WhatsAppOutboundQueue } from '../queue/whatsappOutboundQueue';
@@ -13,6 +11,7 @@ import type {
   WaServiceRow,
 } from '../automations/types';
 import { logger } from '../../../utils';
+
 
 export interface WhatsAppWebhookPayload {
   type?: string;
@@ -105,7 +104,21 @@ export class WhatsAppInboundService {
       return { ok: false };
     }
 
-    const fromPhone = normalizePhone(fromRaw);
+    const contact = resolveWhatsAppContact(fromRaw);
+    // contactKey is used for conversation identity; sendTo is used for outbound replies
+    // (critical for username / @lid contacts where digits-only normalize collapses to "").
+    const fromPhone = contact.contactKey;
+    if (!fromPhone) {
+      logger.warn(
+        { sessionSlug, fromRaw, waMessageId },
+        'WhatsApp webhook contact identity empty after resolve',
+      );
+      return { ok: false };
+    }
+
+    metadata.wa_contact_kind = contact.kind;
+    metadata.wa_contact_raw = contact.raw;
+    metadata.wa_send_to = contact.sendTo;
 
     // Some WhatsApp Web messages arrive without _serialized id — synthesize one for idempotency.
     if (!waMessageId) {
@@ -177,6 +190,12 @@ export class WhatsAppInboundService {
       }
     }
 
+    const contactMeta = {
+      wa_contact_kind: contact.kind,
+      wa_contact_raw: contact.raw,
+      wa_send_to: contact.sendTo,
+    };
+
     // Upsert conversation
     if (conversation) {
       const updated = await pool.query<WaConversationRow>(
@@ -184,13 +203,15 @@ export class WhatsAppInboundService {
          SET last_message_at = NOW(),
              updated_at = NOW(),
              service_id = COALESCE($2, service_id),
-             wwebjs_conversation_id = COALESCE($3, wwebjs_conversation_id)
+             wwebjs_conversation_id = COALESCE($3, wwebjs_conversation_id),
+             metadata = COALESCE(metadata, '{}'::jsonb) || $4::jsonb
          WHERE id = $1
          RETURNING *`,
         [
           conversation.id,
           service?.id ?? null,
           payload.conversation_id ? String(payload.conversation_id) : null,
+          JSON.stringify(contactMeta),
         ],
       );
       conversation = updated.rows[0]
@@ -209,7 +230,7 @@ export class WhatsAppInboundService {
           service.id,
           sessionSlug,
           fromPhone,
-          JSON.stringify({}),
+          JSON.stringify(contactMeta),
           payload.conversation_id ? String(payload.conversation_id) : null,
         ],
       );
@@ -241,6 +262,7 @@ export class WhatsAppInboundService {
       void this.dispatchAndReply({
         sessionSlug,
         fromPhone,
+        sendTo: contact.sendTo,
         body,
         waMessageId,
         eventType,
@@ -265,6 +287,7 @@ export class WhatsAppInboundService {
   private static async dispatchAndReply(ctx: {
     sessionSlug: string;
     fromPhone: string;
+    sendTo: string;
     body: string;
     waMessageId: string;
     eventType: string;
@@ -291,6 +314,12 @@ export class WhatsAppInboundService {
       conversation: ctx.conversation,
     });
 
+    const metaSendTo =
+      typeof ctx.conversation?.metadata?.wa_send_to === 'string'
+        ? ctx.conversation.metadata.wa_send_to
+        : null;
+    const outboundTo = (ctx.sendTo || metaSendTo || ctx.fromPhone).trim();
+
     if (
       (handlerResult.reply || handlerResult.mediaUrl) &&
       ctx.conversation &&
@@ -298,7 +327,7 @@ export class WhatsAppInboundService {
     ) {
       await WhatsAppOutboundQueue.enqueue({
         sessionSlug: ctx.conversation.session_slug,
-        to: ctx.fromPhone,
+        to: outboundTo,
         body: handlerResult.reply || '',
         mediaUrl: handlerResult.mediaUrl ?? null,
         serviceId: ctx.service.id,
@@ -309,6 +338,7 @@ export class WhatsAppInboundService {
         metadata: {
           ...(handlerResult.metadata || {}),
           escalate: handlerResult.escalate === true,
+          wa_send_to: outboundTo,
         },
       });
     }

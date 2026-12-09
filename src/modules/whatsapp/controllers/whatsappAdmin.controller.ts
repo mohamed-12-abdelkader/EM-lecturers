@@ -452,9 +452,15 @@ whatsappAdminRouter.post(
         throw new HttpError(400, 'بيانات المحادثة غير مكتملة');
       }
 
+      const meta = (conversation.metadata || {}) as Record<string, unknown>;
+      const sendTo =
+        typeof meta.wa_send_to === 'string' && meta.wa_send_to.trim()
+          ? meta.wa_send_to.trim()
+          : conversation.contact_phone;
+
       const jobId = await WhatsAppOutboundQueue.enqueue({
         sessionSlug: conversation.session_slug,
-        to: conversation.contact_phone,
+        to: sendTo,
         body: req.body.body,
         serviceId: conversation.service_id ?? null,
         conversationId,

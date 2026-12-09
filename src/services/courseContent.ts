@@ -41,16 +41,8 @@ export class CourseContentService {
     courseId: number,
     studentId: number,
   ): Promise<boolean> {
-    if (await CourseAccessService.isFreePublicCourse(courseId)) {
-      return true;
-    }
-
-    // التحقق من الكورسات العادية
-    const enrollmentCheck = await pool.query(
-      'SELECT 1 FROM enrollments WHERE course_id = $1 AND user_id = $2',
-      [courseId, studentId],
-    );
-    return (enrollmentCheck.rowCount ?? 0) > 0;
+    const access = await CourseAccessService.checkStudentAccess(studentId, courseId);
+    return access.hasAccess;
   }
 
   // تحديد نوع الكورس وإرجاع معلوماته

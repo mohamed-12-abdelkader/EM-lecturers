@@ -685,6 +685,153 @@ export function findUncoveredFigures(
 }
 
 /**
+ * OCR sometimes returns one list/text block for a whole page where a diagram sits beside
+ * a column of text (diagram left, Arabic question lines right). The block box then covers
+ * the diagram, which is therefore never seen as a figure.
+ *
+ * Text lines are wide, flat ink groups that all end at the same edge (right edge for
+ * Arabic). When enough such lines are found and a large strip beside them holds ink that
+ * is not part of them, the block is split into the text column and that side region.
+ */
+export function splitTextColumn(
+  ink: PageInk,
+  box: Box,
+  lineCount: number,
+): { lines: Box[]; figures: Box[] } | null {
+  const W = ink.width;
+  const H = ink.height;
+  const b = clampBox(box, W, H);
+  const bw = b.x1 - b.x0;
+  const bh = b.y1 - b.y0;
+  if (lineCount < 4 || bw < W * 0.6 || bh < H * 0.3) return null;
+
+  // Ink grouped horizontally (words of one line join), barely vertically.
+  const rx = Math.max(3, Math.round(W * 0.012));
+  const rowDil = new Uint8Array(bw * bh);
+  for (let y = 0; y < bh; y++) {
+    let count = 0;
+    for (let x = -rx; x < bw + rx; x++) {
+      const add = x + rx;
+      const rem = x - rx - 1;
+      if (add < bw && add >= 0) count += ink.mask[(b.y0 + y) * W + b.x0 + add];
+      if (rem >= 0 && rem < bw) count -= ink.mask[(b.y0 + y) * W + b.x0 + rem];
+      if (x >= 0 && x < bw && count > 0) rowDil[y * bw + x] = 1;
+    }
+  }
+  const dil = new Uint8Array(bw * bh);
+  for (let x = 0; x < bw; x++) {
+    for (let y = 0; y < bh; y++) {
+      if (rowDil[y * bw + x] || (y > 0 && rowDil[(y - 1) * bw + x]) || (y + 1 < bh && rowDil[(y + 1) * bw + x])) {
+        dil[y * bw + x] = 1;
+      }
+    }
+  }
+
+  const seen = new Uint8Array(bw * bh);
+  const stack = new Int32Array(bw * bh);
+  const comps: Box[] = [];
+  for (let start = 0; start < bw * bh; start++) {
+    if (!dil[start] || seen[start]) continue;
+    let sp = 0;
+    stack[sp++] = start;
+    seen[start] = 1;
+    let x0 = bw;
+    let y0 = bh;
+    let x1 = 0;
+    let y1 = 0;
+    while (sp > 0) {
+      const p = stack[--sp];
+      const x = p % bw;
+      const y = (p - x) / bw;
+      if (x < x0) x0 = x;
+      if (x > x1) x1 = x;
+      if (y < y0) y0 = y;
+      if (y > y1) y1 = y;
+      for (const q of [p - 1, p + 1, p - bw, p + bw]) {
+        if (q < 0 || q >= bw * bh) continue;
+        if ((q === p - 1 && x === 0) || (q === p + 1 && x === bw - 1)) continue;
+        if (dil[q] && !seen[q]) {
+          seen[q] = 1;
+          stack[sp++] = q;
+        }
+      }
+    }
+    comps.push({ x0: b.x0 + x0, y0: b.y0 + y0, x1: b.x0 + x1 + 1, y1: b.y0 + y1 + 1 });
+  }
+
+  // Flat, wide groups: lines of text (a line is at most ~8 % of the page tall).
+  const isFlat = (c: Box) => {
+    const w = c.x1 - c.x0;
+    const h = c.y1 - c.y0;
+    return h >= 5 && h <= H * 0.08 && w >= h * 3 && w >= W * 0.06;
+  };
+  const flat = comps.filter(isFlat);
+  if (flat.length < Math.max(4, lineCount * 0.4)) return null;
+
+  const tol = W * 0.1;
+  const anchored = (edge: 'right' | 'left') => {
+    // The widest lines define the margin the column is aligned to.
+    const widest = [...flat]
+      .sort((a, c) => c.x1 - c.x0 - (a.x1 - a.x0))
+      .slice(0, Math.max(3, Math.ceil(flat.length / 3)));
+    const ref = widest
+      .map((c) => (edge === 'right' ? c.x1 : c.x0))
+      .sort((a, c) => a - c)[Math.floor(widest.length / 2)];
+    return {
+      ref,
+      lines: flat.filter((c) => Math.abs((edge === 'right' ? c.x1 : c.x0) - ref) <= tol),
+    };
+  };
+  const rightCol = anchored('right');
+  const leftCol = anchored('left');
+  const rtl = rightCol.lines.length >= leftCol.lines.length;
+  const { lines, ref: margin } = rtl ? rightCol : leftCol;
+  if (lines.length < Math.max(4, lineCount * 0.4)) return null;
+
+  // Everything that is not an aligned text line, grouped by proximity: drawings, and
+  // text of other columns (a second column of options) which is told apart below.
+  const rest = comps.filter(
+    (c) =>
+      !lines.includes(c) &&
+      // Hairlines (page edge, ruled lines) are not part of a drawing.
+      !(c.y1 - c.y0 < 5 && c.x1 - c.x0 > (c.y1 - c.y0) * 6),
+  );
+  const mergeGap = Math.max(8, W * 0.025);
+  const near = (a: Box, c: Box) =>
+    a.x0 - mergeGap <= c.x1 && c.x0 - mergeGap <= a.x1 && a.y0 - mergeGap <= c.y1 && c.y0 - mergeGap <= a.y1;
+  const groups: Array<{ box: Box; parts: Box[] }> = [];
+  for (const c of rest) groups.push({ box: c, parts: [c] });
+  for (let merged = true; merged; ) {
+    merged = false;
+    for (let i = 0; i < groups.length && !merged; i++) {
+      for (let j = i + 1; j < groups.length && !merged; j++) {
+        if (!near(groups[i].box, groups[j].box)) continue;
+        groups[i] = {
+          box: boxUnion(groups[i].box, groups[j].box),
+          parts: [...groups[i].parts, ...groups[j].parts],
+        };
+        groups.splice(j, 1);
+        merged = true;
+      }
+    }
+  }
+
+  const figures = groups
+    .filter((g) => {
+      // Ink on the text margin is more text (lines the dilation merged), not a drawing.
+      if (rtl ? g.box.x1 >= margin - tol : g.box.x0 <= margin + tol) return false;
+      // A stack of flat ink pieces is another column of text.
+      const flatParts = g.parts.filter(isFlat).length;
+      return !(g.parts.length >= 2 && flatParts >= g.parts.length * 0.8);
+    })
+    .map((g) => trimBoxToInk(ink, g.box, 2))
+    .filter((f) => f.x1 - f.x0 >= W * 0.12 && f.y1 - f.y0 >= H * 0.12)
+    .sort((a, c) => boxArea(c) - boxArea(a));
+  if (figures.length === 0) return null;
+  return { lines, figures };
+}
+
+/**
  * Adds up to `pad` work px of margin on each side, but only over blank paper — a margin
  * must not bring back a frame line or the edge of the next text line.
  */

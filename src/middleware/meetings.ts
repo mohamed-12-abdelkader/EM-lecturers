@@ -132,15 +132,14 @@ const checkMeetingCourseMeetingsListAccess = async (req: Request, res: Response,
     }
 
     if (user.role === 'student') {
-      if (course.is_free === true) {
-        return next();
-      }
-
       const access = await CourseAccessService.checkStudentAccess(user.id, Number(courseId));
       if (access.hasAccess) {
         return next();
       }
-      return res.status(403).json({ message: 'You are not enrolled in this course' });
+      return res.status(403).json({
+        message: access.message || 'You are not enrolled in this course',
+        reason: access.reason,
+      });
     }
 
     return res.status(403).json({ message: 'You are not authorized to view meetings for this course' });

@@ -290,6 +290,54 @@ export function resolveAttemptQuestionIds(opts: {
   return { questionIds, expanded };
 }
 
+/**
+ * أسئلة محاولة مُسلَّمة للتقرير: لا توسّع ولا تقص من بنك الأسئلة الحالي.
+ * المصدر بالترتيب: selected_question_ids المخزّنة، ثم صفوف الإجابات، ثم اختيار seed قديم.
+ * يمنع ظهور أسئلة لم يرها الطالب عند زيادة questions_count أو إضافة أسئلة بعد التسليم.
+ */
+export function freezeSubmittedAttemptQuestionIds(opts: {
+  bankQuestionIds: number[];
+  storedIds?: number[] | null;
+  answeredIds?: number[] | null;
+  questionsCount?: number | null;
+  mode?: QuestionDisplayMode | string | null;
+  seed?: string;
+}): number[] {
+  const bank = [...new Set((opts.bankQuestionIds || []).filter((id) => Number.isInteger(id) && id > 0))];
+  const bankSet = new Set(bank);
+  const stored = (opts.storedIds || []).filter((id) => Number.isInteger(id) && id > 0);
+  if (stored.length) {
+    const kept: number[] = [];
+    const seen = new Set<number>();
+    for (const id of stored) {
+      if (!bankSet.has(id) || seen.has(id)) continue;
+      kept.push(id);
+      seen.add(id);
+    }
+    if (kept.length) return kept;
+  }
+
+  const answered = (opts.answeredIds || []).filter((id) => Number.isInteger(id) && id > 0);
+  if (answered.length) {
+    const kept: number[] = [];
+    const seen = new Set<number>();
+    for (const id of answered) {
+      if (!bankSet.has(id) || seen.has(id)) continue;
+      kept.push(id);
+      seen.add(id);
+    }
+    if (kept.length) return kept;
+  }
+
+  return resolveAttemptQuestionIds({
+    bankQuestionIds: bank,
+    storedIds: null,
+    questionsCount: opts.questionsCount,
+    mode: opts.mode,
+    seed: opts.seed,
+  }).questionIds;
+}
+
 export function orderItemsByIds<T extends { id: number }>(items: T[], ids: number[]): T[] {
   const byId = new Map(
     items.map((item) => [Number((item as { id: number }).id), item] as const),

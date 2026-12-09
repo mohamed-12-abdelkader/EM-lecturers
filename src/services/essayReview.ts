@@ -521,7 +521,8 @@ export class EssayReviewService {
        JOIN course_level_exam_questions q ON q.id = a.question_id
        WHERE a.attempt_id = $1
          AND q.type = 'ESSAY'
-         AND a.grading_status = 'incorrect'`,
+         AND a.grading_status = 'incorrect'
+       ORDER BY a.question_id ASC`,
       [attemptId],
     );
     return res.rows.map((row) => this.mapIncorrectEssay(row));
@@ -537,7 +538,8 @@ export class EssayReviewService {
        JOIN exam_questions q ON q.id = a.question_id
        WHERE a.submission_id = $1
          AND q.question_kind = 'essay'
-         AND a.grading_status = 'incorrect'`,
+         AND a.grading_status = 'incorrect'
+       ORDER BY a.question_id ASC`,
       [submissionId],
     );
     return res.rows.map((row) => this.mapIncorrectEssay(row));

@@ -1,9 +1,11 @@
 import sharp from 'sharp';
+import { applyMarkedAnswers } from './ocrMarkedAnswer';
 import { assertMistralConfigured, DEFAULT_MISTRAL_CHAT_MODEL, getMistralConfig } from '../config/mistral';
 import {
   buildQuestionExtractionPrompt,
   normalizeExtractionContentMode,
   resolveExtractionMode,
+  sanitizeExtractionUserNotes,
   type ExtractionContentMode,
 } from '../prompts/mistralQuestionExtraction.prompt';
 import {
@@ -18,7 +20,13 @@ import {
 } from '../types/mistralQuestionExtraction';
 import { config, HttpError, logger, uploadBufferToCloudinary } from '../utils';
 import { isDeepSeekChatModel, resolveChatModel } from '../config/questionExtractionModels';
-import { expandMultiPartQuestions, foldSingletonPassages } from '../utils/expandMultiPartQuestions';
+import {
+  expandMultiPartQuestions,
+  foldSingletonPassages,
+  propagateSharedQuestionStem,
+  shareHeadFiguresAcrossPoints,
+  sharedHeadFigureIds,
+} from '../utils/expandMultiPartQuestions';
 import { MistralOcrService, parsePdfPageRange, type MistralOcrResult } from './mistralOcr';
 import { fetchWithRetry } from '../utils/fetchWithRetry';
 import {
@@ -1792,6 +1800,19 @@ function repairImageChoiceOptions(
     }
   }
 
+  // Figures / tables the model already attached to a question as its own drawing. They
+  // are not another question's choices (a last question with plain text options must not
+  // collect the page's figures).
+  const ownedByQuestion = new Map<string, Set<number>>();
+  questions.forEach((q, qi) => {
+    for (const im of q.question_images || []) {
+      if (!im.image_id || isChoiceOptionImage(im)) continue;
+      const owners = ownedByQuestion.get(im.image_id) ?? new Set<number>();
+      owners.add(qi);
+      ownedByQuestion.set(im.image_id, owners);
+    }
+  });
+
   return questions.map((question, index) => {
     // Open questions (explain / calculate) have no options — never invent image choices.
     if ((question.options || []).length < MIN_MCQ_OPTIONS) return question;
@@ -1838,9 +1859,13 @@ function repairImageChoiceOptions(
           } as InternalQuestionImage),
       );
 
-    let candidates = [...sliceImages, ...markdownOnly].filter(
-      (img, i, arr) => arr.findIndex((x) => x.image_id === img.image_id) === i,
-    );
+    let candidates = [...sliceImages, ...markdownOnly]
+      .filter((img, i, arr) => arr.findIndex((x) => x.image_id === img.image_id) === i)
+      .filter((img) => {
+        if (isChoiceOptionImage(img)) return true;
+        const owners = ownedByQuestion.get(img.image_id);
+        return !owners || owners.has(index) || owners.size === 0;
+      });
 
     const choiceTyped = candidates.filter(isChoiceOptionImage);
     if (choiceTyped.length >= 2) {
@@ -1930,6 +1955,53 @@ function repairImageChoiceOptions(
 }
 
 type FigurePosition = { page: number; box: Box };
+
+/**
+ * 2–4 figures in one horizontal row, and the question has no real option text:
+ * each figure is a choice (rightmost = أ). A row that belongs to a question which
+ * already has text choices is left alone.
+ */
+function promoteRowFiguresToChoices(
+  questions: MistralExtractedQuestion[],
+  positions: Map<string, FigurePosition>,
+): MistralExtractedQuestion[] {
+  const labels = ['أ', 'ب', 'ج', 'د'];
+  return questions.map((q) => {
+    const options = q.options ?? [];
+    const hasRealText = options.some((opt) => (opt.text || '').trim().length > 1 || opt.image_id);
+    if (hasRealText) return q;
+    const figures = ((q.question_images ?? []) as InternalQuestionImage[]).filter(
+      (img) =>
+        !isChoiceOptionImage(img) &&
+        !(img.image_type || '').toLowerCase().includes('table') &&
+        positions.has(img.image_id),
+    );
+    if (figures.length < 2 || figures.length > 4) return q;
+    const placed = figures.map((img) => ({ img, pos: positions.get(img.image_id)! }));
+    if (new Set(placed.map((item) => item.pos.page)).size !== 1) return q;
+    const midY = placed.map((item) => (item.pos.box.y0 + item.pos.box.y1) / 2);
+    const avgH =
+      placed.reduce((sum, item) => sum + (item.pos.box.y1 - item.pos.box.y0), 0) / placed.length;
+    if (Math.max(...midY) - Math.min(...midY) > avgH * 0.75) return q;
+    const order = [...placed].sort(
+      (a, b) => (b.pos.box.x0 + b.pos.box.x1) / 2 - (a.pos.box.x0 + a.pos.box.x1) / 2,
+    );
+    const ids = new Set(order.map((item) => item.img.image_id));
+    return {
+      ...q,
+      options: order.map((item, i) => ({
+        label: labels[i],
+        text: '',
+        image_id: item.img.image_id,
+      })),
+      question_images: (q.question_images ?? []).map((img) =>
+        ids.has(img.image_id) ? { ...img, image_type: 'choice_option' } : img,
+      ),
+      correct_answer_index: null,
+      correct_answer: null,
+    };
+  });
+}
 
 /** Page + box (OCR coords) of every OCR image/table crop, by image id. */
 function collectFigurePositions(ocr: MistralOcrResult): Map<string, FigurePosition> {
@@ -2028,9 +2100,15 @@ function regionCropStemFigures(
         .find((s) => s && s.page === stem.page && s.box.y0 < stem.box.y0);
       const next = stems.slice(qi + 1).find((s) => s && s.page === stem.page && s.box.y0 > stem.box.y0);
       const onPage = stemImages.filter((img) => positions.get(img.image_id)!.page === stem.page);
+      // Figure of the shared head of a multi-part question: it sits above the previous
+      // point on purpose.
+      const sharedIds = sharedHeadFigureIds(questions, qi);
       // Above the previous question's stem: a figure of an earlier question.
       const stale = new Set(
-        onPage.filter((img) => prev && positions.get(img.image_id)!.box.y1 < prev.box.y0).map((img) => img.image_id),
+        onPage
+          .filter((img) => !sharedIds.has(img.image_id))
+          .filter((img) => prev && positions.get(img.image_id)!.box.y1 < prev.box.y0)
+          .map((img) => img.image_id),
       );
       const kept = onPage.filter((img) => !stale.has(img.image_id));
       const bottomLimit = next ? next.box.y0 : (page.dimensions?.height ?? 0);
@@ -2471,7 +2549,10 @@ function applyContentModePostProcess(
   questions: MistralExtractedQuestion[],
   contentMode: ExtractionContentMode,
 ): { passages: MistralExtractedPassage[]; questions: MistralExtractedQuestion[] } {
-  const expanded = expandMultiPartQuestions(normalizePassages(passages), dedupeByNumber(questions));
+  const expanded = expandMultiPartQuestions(
+    normalizePassages(passages),
+    propagateSharedQuestionStem(dedupeByNumber(questions)),
+  );
 
   if (contentMode === 'general') {
     return {
@@ -2497,6 +2578,7 @@ async function parseQuestionsWithChat(
   pageImages: VisionPageImage[] = [],
   subject?: string | null,
   contentMode: ExtractionContentMode = 'auto',
+  userNotes: string | null = null,
 ): Promise<{
   passages: MistralExtractedPassage[];
   questions: MistralExtractedQuestion[];
@@ -2526,6 +2608,7 @@ async function parseQuestionsWithChat(
     hasPageImages,
     subject,
     contentMode,
+    userNotes,
   });
 
   const userContent: unknown = hasPageImages
@@ -2582,6 +2665,7 @@ async function parseQuestionsWithChat(
     hasPageImages: false,
     subject,
     contentMode,
+    userNotes,
   });
 
   if (!response.ok && hasPageImages && response.status >= 400 && response.status < 500) {
@@ -2832,6 +2916,7 @@ async function parseQuestionsWithChatBatched(
   pageImages: VisionPageImage[] = [],
   subject?: string | null,
   contentMode: ExtractionContentMode = 'auto',
+  userNotes: string | null = null,
 ): Promise<{
   passages: MistralExtractedPassage[];
   questions: MistralExtractedQuestion[];
@@ -2867,6 +2952,7 @@ async function parseQuestionsWithChatBatched(
           imagesForBatch(batch),
           subject,
           contentMode,
+          userNotes,
         ),
       ];
     } catch (error) {
@@ -3028,6 +3114,7 @@ export class MistralQuestionExtractionService {
       requestedChatModel,
       subject,
       contentMode,
+      userNotes: options.userNotes,
       sourceFiles: files.map((f) => ({
         filename: f.originalname || f.filename,
         mime_type: MistralOcrService.resolveSupportedMime(f),
@@ -3054,6 +3141,7 @@ export class MistralQuestionExtractionService {
       requestedChatModel?: string;
       subject?: string | null;
       contentMode?: ExtractionContentMode;
+      userNotes?: string | null;
       sourceFiles?: Array<{ filename: string; mime_type: string }>;
       pageImages?: VisionPageImage[];
       printedNumbers?: Promise<PrintedNumber[]>;
@@ -3075,6 +3163,7 @@ export class MistralQuestionExtractionService {
       opts.pageImages ?? [],
       opts.subject,
       contentMode,
+      sanitizeExtractionUserNotes(opts.userNotes),
     );
     const positions = collectFigurePositions(ocr);
     const printed = opts.printedNumbers ? await opts.printedNumbers.catch(() => []) : [];
@@ -3098,9 +3187,11 @@ export class MistralQuestionExtractionService {
     });
     const attachedQuestions = opts.includeQuestionImages
       ? repairImageChoiceOptions(
-          attachOcrImages(
-            attachTablesByMarkdownProximity(questionsWithPassages, ocr, extractedImages),
-            extractedImages,
+          shareHeadFiguresAcrossPoints(
+            attachOcrImages(
+              attachTablesByMarkdownProximity(questionsWithPassages, ocr, extractedImages),
+              extractedImages,
+            ),
           ),
           extractedImages,
           documentContext,
@@ -3124,9 +3215,14 @@ export class MistralQuestionExtractionService {
       ),
     );
     // Short symbol options on photographed pages: re-read from an enlarged crop.
-    const regionChecked = orderCaptionedImageOptions(
-      captionImageOptions(await refineSymbolOptionsFromRegions(sanitized, ocr, opts.rasters), ocr, positions),
+    const regionChecked = await applyMarkedAnswers(
+      orderCaptionedImageOptions(
+        captionImageOptions(await refineSymbolOptionsFromRegions(sanitized, ocr, opts.rasters), ocr, positions),
+        ocr,
+      ),
       ocr,
+      opts.rasters,
+      positions,
     );
     // With page images the model matched figures by sight (marked previews); the text
     // heuristic that moves figures between questions would only undo that.
@@ -3135,6 +3231,9 @@ export class MistralQuestionExtractionService {
       : relocateMisplacedFigures(regionChecked);
     let imageUploadWarnings: string[] = [];
     if (opts.includeQuestionImages) {
+      // A row of figures with no real option text is the choices themselves
+      // (two cell drawings labeled ١ / ٢). Don't merge them into the question image.
+      questionsWithImages = promoteRowFiguresToChoices(questionsWithImages, positions);
       questionsWithImages = await combineMultiImageFigures(
         await regionCropStemFigures(questionsWithImages, ocr, positions, opts.rasters),
         positions,
