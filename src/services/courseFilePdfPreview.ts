@@ -6,7 +6,9 @@ import { HttpError, logger } from '../utils';
 import { renderPdfPages } from './ocrPageRaster';
 import type { CourseFileRow } from './courseFiles';
 
-const PREVIEW_DPI = 144;
+const PREVIEW_DPI = 160;
+/** bump to invalidate old clipped/low-quality cached page images */
+const PREVIEW_CACHE_VERSION = 'v2';
 const PREVIEW_ROOT = path.join(process.cwd(), 'uploads', 'course-pdf-previews');
 
 type PreviewMeta = {
@@ -21,7 +23,7 @@ function previewDir(fileId: number): string {
 }
 
 function pagePath(fileId: number, page1Based: number): string {
-  return path.join(previewDir(fileId), `p-${page1Based}.jpg`);
+  return path.join(previewDir(fileId), `${PREVIEW_CACHE_VERSION}-p-${page1Based}.jpg`);
 }
 
 function metaPath(fileId: number): string {
@@ -29,7 +31,7 @@ function metaPath(fileId: number): string {
 }
 
 function sourceKeyOf(file: CourseFileRow): string {
-  return `${file.file_key || ''}|${file.file_url || ''}|${file.updated_at || ''}|${file.file_size || ''}`;
+  return `${PREVIEW_CACHE_VERSION}|${file.file_key || ''}|${file.file_url || ''}|${file.updated_at || ''}|${file.file_size || ''}|dpi:${PREVIEW_DPI}`;
 }
 
 async function readMeta(fileId: number): Promise<PreviewMeta | null> {
@@ -129,7 +131,8 @@ export async function getCourseFilePdfPreviewPage(
   }
 
   const jpeg = await sharp(page.buffer)
-    .jpeg({ quality: 82, mozjpeg: true })
+    .rotate() // احترام orientation إن وُجد
+    .jpeg({ quality: 88, mozjpeg: true, chromaSubsampling: '4:4:4' })
     .toBuffer();
 
   await fs.mkdir(previewDir(file.id), { recursive: true });
