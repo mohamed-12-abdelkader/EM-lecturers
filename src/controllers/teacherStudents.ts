@@ -25,7 +25,9 @@ const uploadCsv = multer({
 });
 
 const RegistrationSettingsSchema = z.object({
-  registration_mode: z.enum(['self_registration', 'teacher_registration']).optional(),
+  registration_mode: z
+    .enum(['self_registration', 'teacher_registration', 'hybrid'])
+    .optional(),
   default_password_from_phone: z.boolean().optional(),
   students_can_choose_study_group: z.boolean().optional(),
 });
@@ -102,6 +104,31 @@ router.put(
       parsed.data,
     );
     res.json({ success: true, data: settings });
+  }),
+);
+
+/** تصدير CSV لأكواد الطلاب */
+router.get(
+  '/export.csv',
+  asyncWrapper(async (req, res) => {
+    const csv = await TeacherManagedStudentsService.exportStudentsCsv(
+      req.user!.id,
+      resolveTenantId(req),
+      {
+        search: req.query.search ? String(req.query.search) : undefined,
+        grade_id: req.query.grade_id ? Number(req.query.grade_id) : undefined,
+        group_id: req.query.group_id ? Number(req.query.group_id) : undefined,
+        account_status: req.query.account_status
+          ? (String(req.query.account_status) as ManagedStudentAccountStatus)
+          : undefined,
+      },
+    );
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="students-codes-${Date.now()}.csv"`,
+    );
+    res.send(csv);
   }),
 );
 
@@ -311,6 +338,27 @@ router.get(
       resolveTenantId(req),
     );
     res.json({ success: true, data: logs });
+  }),
+);
+
+/** إعادة إنشاء كود دخول الطالب */
+router.post(
+  '/:studentId/regenerate-code',
+  asyncWrapper(async (req, res) => {
+    const studentId = Number(req.params.studentId);
+    if (!Number.isInteger(studentId) || studentId <= 0) {
+      return res.status(400).json({ success: false, message: 'معرف الطالب غير صالح' });
+    }
+    const data = await TeacherManagedStudentsService.regenerateStudentCode(
+      req.user!.id,
+      resolveTenantId(req),
+      studentId,
+    );
+    res.json({
+      success: true,
+      message: 'تم إنشاء كود دخول جديد للطالب',
+      data,
+    });
   }),
 );
 

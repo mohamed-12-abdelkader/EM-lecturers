@@ -1,4 +1,6 @@
 import pool from '../db/pool';
+import { opensAllCoursesAutomatically } from './registrationModes';
+import { TeacherManagedStudentsService } from './teacherManagedStudents';
 
 /**
  * واجهة بيانات التسجيل مع معلومات التحكم في الوصول
@@ -70,6 +72,69 @@ export class CourseAccessService {
   }
 
   /**
+   * وضع السنتر (teacher_registration): فتح كورسات منصة المدرس تلقائياً
+   * مع احترام الصف الدراسي وعدم تجاوز منصات أخرى.
+   */
+  static async tryGrantCenterOpenAccess(
+    studentId: number,
+    courseId: number,
+  ): Promise<boolean> {
+    const meta = await pool.query<{
+      student_tenant_id: number | null;
+      course_tenant_id: number | null;
+      course_teacher_id: number | null;
+      owner_user_id: number | null;
+    }>(
+      `SELECT
+         u.tenant_id AS student_tenant_id,
+         c.tenant_id AS course_tenant_id,
+         c.teacher_id AS course_teacher_id,
+         t.owner_user_id
+       FROM users u
+       CROSS JOIN courses c
+       LEFT JOIN tenants t ON t.id = COALESCE(c.tenant_id, u.tenant_id)
+       WHERE u.id = $1 AND c.id = $2
+       LIMIT 1`,
+      [studentId, courseId],
+    );
+    if (!meta.rowCount) return false;
+    const row = meta.rows[0];
+    const tenantId = Number(row.student_tenant_id || 0);
+    if (!tenantId) return false;
+
+    // لا عبور بين المنصات
+    if (
+      row.course_tenant_id != null &&
+      Number(row.course_tenant_id) > 0 &&
+      Number(row.course_tenant_id) !== tenantId
+    ) {
+      return false;
+    }
+
+    const settings = await TeacherManagedStudentsService.getRegistrationSettings(tenantId);
+    if (!opensAllCoursesAutomatically(settings.registration_mode)) return false;
+
+    // الكورس يخص مالك المنصة أو نفس الـ tenant
+    const ownerId = Number(row.owner_user_id || 0);
+    const courseTeacherId = Number(row.course_teacher_id || 0);
+    if (ownerId && courseTeacherId && ownerId !== courseTeacherId) {
+      // كورس لمدرس آخر داخل academy — اسمح إن كان نفس tenant فقط
+      if (Number(row.course_tenant_id) !== tenantId) return false;
+    }
+
+    const gradeOk = await this.studentMatchesCourseGrade(studentId, courseId);
+    if (!gradeOk) return false;
+
+    await pool.query(
+      `INSERT INTO enrollments (user_id, course_id, subscription_status)
+       VALUES ($1, $2, 'active')
+       ON CONFLICT (user_id, course_id) DO NOTHING`,
+      [studentId, courseId],
+    );
+    return true;
+  }
+
+  /**
    * التحقق من صلاحية الطالب للوصول إلى محتوى المقرر
    * الكورس المجاني يحتاج اشتراك (enrollment) مثل المدفوع — بدون كود تفعيل.
    */
@@ -86,6 +151,10 @@ export class CourseAccessService {
 
     // إذا لم يكن الطالب مسجل في المقرر
     if (!enrollmentResult.rowCount) {
+      const granted = await this.tryGrantCenterOpenAccess(studentId, courseId);
+      if (granted) {
+        return { hasAccess: true };
+      }
       return {
         hasAccess: false,
         message: 'غير مسجل في هذا المقرر الدراسي',

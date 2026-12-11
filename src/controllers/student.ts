@@ -636,24 +636,40 @@ router.get(
       [studentId, tenant.owner_user_id, studentGradeIds],
     );
 
-    const courses = coursesRes.rows.map((course) => ({
-      id: course.id,
-      title: course.title,
-      description: course.description,
-      price: course.price,
-      avatar: course.avatar,
-      is_free: course.is_free === true,
-      grade: course.grade_id
-        ? {
-            id: course.grade_id,
-            name: course.grade_name,
-            slug: course.grade_slug,
-          }
-        : null,
-      is_enrolled: Boolean(course.is_enrolled),
-      access_status: course.is_enrolled ? 'open' : 'locked',
-      created_at: course.created_at,
-    }));
+    const openAll = await TeacherManagedStudentsService.isCenterOpenCoursesMode(tenant.id);
+
+    if (openAll && coursesRes.rows.length) {
+      const ids = coursesRes.rows.map((c) => Number(c.id)).filter(Boolean);
+      await pool.query(
+        `INSERT INTO enrollments (user_id, course_id, subscription_status)
+         SELECT $1, x.course_id, 'active'
+         FROM UNNEST($2::int[]) AS x(course_id)
+         ON CONFLICT (user_id, course_id) DO NOTHING`,
+        [studentId, ids],
+      );
+    }
+
+    const courses = coursesRes.rows.map((course) => {
+      const enrolled = openAll ? true : Boolean(course.is_enrolled);
+      return {
+        id: course.id,
+        title: course.title,
+        description: course.description,
+        price: course.price,
+        avatar: course.avatar,
+        is_free: course.is_free === true,
+        grade: course.grade_id
+          ? {
+              id: course.grade_id,
+              name: course.grade_name,
+              slug: course.grade_slug,
+            }
+          : null,
+        is_enrolled: enrolled,
+        access_status: enrolled ? 'open' : 'locked',
+        created_at: course.created_at,
+      };
+    });
 
     return res.json({
       success: true,
@@ -666,6 +682,7 @@ router.get(
           teacher_avatar: teacherAvatar,
         },
         student_grade_ids: studentGradeIds,
+        open_all_courses: openAll,
         courses,
       },
     });

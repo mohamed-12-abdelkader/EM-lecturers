@@ -143,8 +143,9 @@ export class StudentsService {
     const group = await GroupsRepository.findById(groupId, teacherId);
     if (!group) throw new HttpError(404, 'المجموعة غير موجودة');
 
-    // Allocate per-group id first so student_code starts at 1 inside this group
-    const memberNo = await StudentsRepository.nextGroupMemberNo(groupId);
+    // كود دخول 4 أرقام عشوائي (أرقام مختلفة وغير متسلسل) — فريد للمدرس والمجموعة
+    const code = await StudentsRepository.allocateSecureFourDigitCode(teacherId, groupId);
+    const memberNo = Number(code);
 
     const student = await StudentsRepository.create({
       teacherId,
@@ -152,7 +153,7 @@ export class StudentsService {
       phone: input.phone.trim(),
       parentPhone: input.parent_phone?.trim() || null,
       notes: input.notes,
-      studentCode: String(memberNo),
+      studentCode: code,
     });
 
     const enrollment = await StudentsRepository.enrollWithMemberNo(student.id, groupId, memberNo);
@@ -165,7 +166,7 @@ export class StudentsService {
       qrToken,
       qrPayload: payload,
       qrImageBase64,
-      barcode: String(memberNo),
+      barcode: code,
     });
 
     // إنشاء اشتراك الشهر الحالي إن وُجد شهر مفتوح أو دائماً
@@ -215,7 +216,7 @@ export class StudentsService {
       ...detail!,
       group_student_id: enrollment.member_no ?? memberNo,
       member_no: enrollment.member_no ?? memberNo,
-      student_code: String(enrollment.member_no ?? memberNo),
+      student_code: student.student_code || code,
     };
   }
 

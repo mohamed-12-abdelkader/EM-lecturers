@@ -1,4 +1,6 @@
+import crypto from 'node:crypto';
 import pool from '../../../db/pool';
+import { HttpError } from '../../../utils';
 import type {
   EnrollmentStatus,
   TcQrCodeRow,
@@ -7,31 +9,91 @@ import type {
   TcStudentRow,
 } from '../types';
 
+function hasAllDistinctDigits(code: string): boolean {
+  return new Set(code).size === code.length;
+}
+
+function isTrivialFourDigit(code: string): boolean {
+  if (/^(\d)\1{3}$/.test(code)) return true; // 1111
+  const asc = '0123456789';
+  const desc = '9876543210';
+  if (asc.includes(code) || desc.includes(code)) return true; // 1234 / 4321
+  return false;
+}
+
 export class StudentsRepository {
   static async nextStudentCode(teacherId: number, client = pool): Promise<string> {
-    const seq = await client.query<{ last_value: number }>(
-      `INSERT INTO tc_student_code_seq (teacher_id, last_value)
-       VALUES ($1, 1)
-       ON CONFLICT (teacher_id)
-       DO UPDATE SET last_value = tc_student_code_seq.last_value + 1
-       RETURNING last_value`,
-      [teacherId],
-    );
-    const n = seq.rows[0].last_value;
-    return `TC-${teacherId}-${String(n).padStart(4, '0')}`;
+    // تفضيل كود دخول 4 أرقام عشوائي؛ fallback لتسلسل قديم إن لزم
+    try {
+      return await this.allocateSecureFourDigitCode(teacherId, null, client);
+    } catch {
+      const seq = await client.query<{ last_value: number }>(
+        `INSERT INTO tc_student_code_seq (teacher_id, last_value)
+         VALUES ($1, 1)
+         ON CONFLICT (teacher_id)
+         DO UPDATE SET last_value = tc_student_code_seq.last_value + 1
+         RETURNING last_value`,
+        [teacherId],
+      );
+      const n = seq.rows[0].last_value;
+      return `TC-${teacherId}-${String(n).padStart(4, '0')}`;
+    }
   }
 
-  /** Next visible student id inside a group (1, 2, 3, … independent per group). */
+  /**
+   * كود سنتر 4 أرقام (1000–9999): أرقام مختلفة + غير متسلسل/مكرر،
+   * فريد على مستوى المدرس (student_code) والمجموعة (member_no).
+   */
+  static async allocateSecureFourDigitCode(
+    teacherId: number,
+    groupId: number | null,
+    client = pool,
+  ): Promise<string> {
+    for (let attempt = 0; attempt < 80; attempt++) {
+      const n = crypto.randomInt(1000, 10000); // 1000..9999
+      const code = String(n);
+      if (!hasAllDistinctDigits(code) || isTrivialFourDigit(code)) continue;
+
+      const takenByTeacher = await client.query(
+        `SELECT 1 FROM tc_students
+         WHERE teacher_id = $1
+           AND deleted_at IS NULL
+           AND regexp_replace(COALESCE(student_code, ''), '[^0-9]', '', 'g') = $2
+         LIMIT 1`,
+        [teacherId, code],
+      );
+      if (takenByTeacher.rowCount) continue;
+
+      if (groupId != null) {
+        const takenInGroup = await client.query(
+          `SELECT 1 FROM tc_student_groups
+           WHERE group_id = $1
+             AND deleted_at IS NULL
+             AND member_no = $2
+           LIMIT 1`,
+          [groupId, n],
+        );
+        if (takenInGroup.rowCount) continue;
+      }
+
+      return code;
+    }
+    throw new HttpError(500, 'تعذر توليد كود طالب فريد من 4 أرقام');
+  }
+
+  /** @deprecated تفضيل allocateSecureFourDigitCode — يبقى للتوافق */
   static async nextGroupMemberNo(groupId: number, client = pool): Promise<number> {
-    const seq = await client.query<{ last_value: number }>(
-      `INSERT INTO tc_group_member_seq (group_id, last_value)
-       VALUES ($1, 1)
-       ON CONFLICT (group_id)
-       DO UPDATE SET last_value = tc_group_member_seq.last_value + 1
-       RETURNING last_value`,
+    // نحتاج teacher_id للمجموعة عشان نفرّد الكود على مستوى المدرس
+    const g = await client.query<{ teacher_id: number }>(
+      `SELECT teacher_id FROM tc_groups WHERE id = $1 LIMIT 1`,
       [groupId],
     );
-    return seq.rows[0].last_value;
+    const teacherId = Number(g.rows[0]?.teacher_id || 0);
+    if (!teacherId) {
+      throw new HttpError(400, 'المجموعة غير صالحة');
+    }
+    const code = await this.allocateSecureFourDigitCode(teacherId, groupId, client);
+    return Number(code);
   }
 
   static async create(input: {
@@ -267,8 +329,13 @@ export class StudentsRepository {
     return result.rows.map((row) => ({
       ...row,
       group_student_id: row.member_no,
-      // Display code inside the group is the per-group number (1, 2, 3…)
-      student_code: row.member_no != null ? String(row.member_no) : row.student_code,
+      // اعرض كود السنتر المخزّن (4 أرقام)، مع fallback لـ member_no للسجلات القديمة
+      student_code:
+        row.student_code && String(row.student_code).trim()
+          ? String(row.student_code)
+          : row.member_no != null
+            ? String(row.member_no)
+            : row.student_code,
     }));
   }
 

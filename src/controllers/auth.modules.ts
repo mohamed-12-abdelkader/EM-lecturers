@@ -101,8 +101,7 @@ export const Login = z
       .optional(),
     student_code: z
       .string()
-      .min(4)
-      .max(20)
+      .max(40)
       .transform((s) => s.replace(/\D/g, ''))
       .optional(),
     password: z.string().optional(),
@@ -126,8 +125,8 @@ export const Login = z
     message: 'password is required when logging in with email or phone',
     path: ['password'],
   })
-  .refine((data) => !data.student_code || data.student_code.length >= 4, {
-    message: 'student_code must be at least 4 digits',
+  .refine((data) => !data.student_code || data.student_code.length >= 1, {
+    message: 'student_code must contain digits',
     path: ['student_code'],
   });
 

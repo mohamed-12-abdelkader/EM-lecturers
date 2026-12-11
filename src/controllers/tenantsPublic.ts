@@ -8,7 +8,13 @@ import {
   getPublicCoursesBySubdomain,
   getPublicFreeLecturesBySubdomain,
 } from '../services/publicTeacherPlatform';
-import { TeacherManagedStudentsService } from '../services/teacherManagedStudents';
+import {
+  TeacherManagedStudentsService,
+  allowsSelfRegistration,
+  allowsStudentCodeLogin,
+  allowsCodeOnlyLogin,
+  opensAllCoursesAutomatically,
+} from '../services/teacherManagedStudents';
 import { TeacherVideoPlaybackService } from '../services/teacherVideoPlayback';
 import { StudentDeviceRestrictionService } from '../services/studentDeviceRestriction';
 import { CourseGroupAccessService } from '../services/courseGroupAccess';
@@ -414,30 +420,35 @@ router.get(
     }
 
     const data = await TeacherManagedStudentsService.getRegistrationSettings(tenant.id);
+    const mode = data.registration_mode;
     const deviceSettings = await StudentDeviceRestrictionService.getSettings(tenant.id);
     const teacherId = await CourseGroupAccessService.resolveTenantOwnerTeacherId(tenant.id);
     const groupSettings = teacherId
       ? await CourseGroupAccessService.getTeacherSettings(teacherId)
       : { course_group_access_enabled: false };
 
+    const message =
+      mode === 'teacher_registration'
+        ? 'يتم إنشاء الحسابات بواسطة المدرس. سجّل الدخول برقم الطالب فقط على منصة المدرس.'
+        : mode === 'hybrid'
+          ? 'يمكنك إنشاء حسابك بنفسك والاشتراك في الكورسات. أدوات إدارة السنتر متاحة للمدرس بشكل منفصل.'
+          : null;
+
     res.json({
       success: true,
       data: {
-        registration_mode: data.registration_mode,
-        self_registration_enabled: data.registration_mode === 'self_registration',
-        login_with_student_code: data.registration_mode === 'teacher_registration',
-        login_with_code_only: data.registration_mode === 'teacher_registration',
+        registration_mode: mode,
+        self_registration_enabled: allowsSelfRegistration(mode),
+        login_with_student_code: allowsStudentCodeLogin(mode),
+        login_with_code_only: allowsCodeOnlyLogin(mode),
+        open_all_courses: opensAllCoursesAutomatically(mode),
         student_code_digits_only: true,
         course_group_access_enabled: groupSettings.course_group_access_enabled,
         requires_course_group_selection:
-          groupSettings.course_group_access_enabled &&
-          data.registration_mode === 'self_registration',
+          groupSettings.course_group_access_enabled && allowsSelfRegistration(mode),
         student_device_limit: deviceSettings.student_device_limit,
         single_device: deviceSettings.single_device,
-        message:
-          data.registration_mode === 'teacher_registration'
-            ? 'يتم إنشاء الحسابات بواسطة المدرس. سجّل الدخول برقم الطالب و subdomain المنصة فقط.'
-            : null,
+        message,
       },
     });
   }),

@@ -7,7 +7,11 @@ import { ipKeyGenerator, rateLimit } from 'express-rate-limit';
 import { asyncWrapper, config, sendEmail, HttpError } from '../utils';
 import { validate } from '../middleware/validateReq';
 import { ForgotPassword, Login, ResetPassword, RegisterAdminOrTeacher } from './auth.modules';
-import { TeacherManagedStudentsService } from '../services/teacherManagedStudents';
+import {
+  TeacherManagedStudentsService,
+  allowsCodeOnlyLogin,
+} from '../services/teacherManagedStudents';
+import { CenterStudentLoginBridge } from '../services/centerStudentLoginBridge';
 import { StudentDeviceRestrictionService } from '../services/studentDeviceRestriction';
 import {
   AuthSessionsService,
@@ -93,10 +97,17 @@ router.post(
 
     const queryUserByTenant = async (tenantId: number) => {
       if (student_code) {
-        const user = await TeacherManagedStudentsService.findStudentByCode(
+        let user = await TeacherManagedStudentsService.findStudentByCode(
           student_code,
           tenantId,
         );
+        // كود طلاب السنتر (tc_students) مثل "10" — مش بالضرورة موجود في users.student_code
+        if (!user) {
+          user = await CenterStudentLoginBridge.resolvePlatformUserByCenterCode({
+            tenantId,
+            studentCode: student_code,
+          });
+        }
         return { rowCount: user ? 1 : 0, rows: user ? [user] : [] };
       }
       if (email) {
@@ -230,7 +241,7 @@ router.post(
       !!student_code &&
       !email &&
       !phone &&
-      registrationSettings.registration_mode === 'teacher_registration';
+      allowsCodeOnlyLogin(registrationSettings.registration_mode);
 
     if (!studentCodeOnlyLogin) {
       if (!password) {

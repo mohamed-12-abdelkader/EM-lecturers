@@ -3,7 +3,22 @@ import type { PoolClient } from 'pg';
 import pool from '../db/pool';
 import { HttpError } from '../utils';
 import { enforceStudentLimit } from './teacherPlanPolicy';
-export type RegistrationMode = 'self_registration' | 'teacher_registration';
+import {
+  allowsCodeOnlyLogin,
+  allowsSelfRegistration,
+  opensAllCoursesAutomatically,
+  parseRegistrationMode,
+  type RegistrationMode,
+} from './registrationModes';
+
+export type { RegistrationMode } from './registrationModes';
+export {
+  allowsCodeOnlyLogin,
+  allowsSelfRegistration,
+  allowsStudentCodeLogin,
+  opensAllCoursesAutomatically,
+  parseRegistrationMode,
+} from './registrationModes';
 
 export type ManagedStudentAccountStatus = 'active' | 'inactive' | 'suspended';
 
@@ -121,10 +136,8 @@ export class TeacherManagedStudentsService {
   static async getRegistrationSettings(tenantId: number): Promise<RegistrationSettings> {
     await this.ensureSchema();
     const data = await loadTenantSettings(tenantId);
-    const mode = data.registration_mode;
     return {
-      registration_mode:
-        mode === 'teacher_registration' ? 'teacher_registration' : 'self_registration',
+      registration_mode: parseRegistrationMode(data.registration_mode),
       default_password_from_phone: data.default_password_from_phone !== false,
       // افتراضيًا مسموح — يُقفل فقط إذا المدرس ضبطها صراحةً على false
       students_can_choose_study_group: data.students_can_choose_study_group !== false,
@@ -138,7 +151,9 @@ export class TeacherManagedStudentsService {
     await this.ensureSchema();
     const current = await this.getRegistrationSettings(tenantId);
     const next: RegistrationSettings = {
-      registration_mode: patch.registration_mode ?? current.registration_mode,
+      registration_mode: patch.registration_mode
+        ? parseRegistrationMode(patch.registration_mode)
+        : current.registration_mode,
       default_password_from_phone:
         patch.default_password_from_phone ?? current.default_password_from_phone,
       students_can_choose_study_group:
@@ -147,7 +162,8 @@ export class TeacherManagedStudentsService {
 
     if (
       next.registration_mode !== 'self_registration' &&
-      next.registration_mode !== 'teacher_registration'
+      next.registration_mode !== 'teacher_registration' &&
+      next.registration_mode !== 'hybrid'
     ) {
       throw new HttpError(400, 'registration_mode غير صالح');
     }
@@ -171,7 +187,12 @@ export class TeacherManagedStudentsService {
 
   static async isSelfRegistrationAllowed(tenantId: number): Promise<boolean> {
     const settings = await this.getRegistrationSettings(tenantId);
-    return settings.registration_mode === 'self_registration';
+    return allowsSelfRegistration(settings.registration_mode);
+  }
+
+  static async isCenterOpenCoursesMode(tenantId: number): Promise<boolean> {
+    const settings = await this.getRegistrationSettings(tenantId);
+    return opensAllCoursesAutomatically(settings.registration_mode);
   }
 
   static async assertTeacherOwnsTenant(teacherId: number, tenantId: number) {
@@ -325,8 +346,11 @@ export class TeacherManagedStudentsService {
     let mustChangePassword = false;
 
     if (!plainPassword) {
-      if (
-        settings.registration_mode !== 'teacher_registration' &&
+      // في وضع السنتر (code-only) نولّد كلمة سر داخلية عشوائية — الدخول بالكود فقط
+      if (allowsCodeOnlyLogin(settings.registration_mode)) {
+        plainPassword = Math.random().toString(36).slice(-12);
+        mustChangePassword = false;
+      } else if (
         input.use_phone_as_password !== false &&
         settings.default_password_from_phone &&
         input.phone
@@ -335,7 +359,7 @@ export class TeacherManagedStudentsService {
         mustChangePassword = true;
       } else {
         plainPassword = Math.random().toString(36).slice(-12);
-        mustChangePassword = false;
+        mustChangePassword = true;
       }
     }
 
@@ -378,17 +402,17 @@ export class TeacherManagedStudentsService {
       await client.query('COMMIT');
 
       const full = await this.getStudentById(teacherId, tenantId, student.id);
+      const codeOnly = allowsCodeOnlyLogin(settings.registration_mode);
       return {
         student: full,
         credentials: {
           student_code: studentCode,
-          login_with_code_only: settings.registration_mode === 'teacher_registration',
-          temporary_password:
-            settings.registration_mode === 'teacher_registration'
-              ? undefined
-              : mustChangePassword
-                ? plainPassword
-                : undefined,
+          login_with_code_only: codeOnly,
+          temporary_password: codeOnly
+            ? undefined
+            : mustChangePassword
+              ? plainPassword
+              : undefined,
           must_change_password: mustChangePassword,
         },
       };
@@ -719,6 +743,78 @@ export class TeacherManagedStudentsService {
     }
 
     return this.getStudentById(teacherId, tenantId, studentId);
+  }
+
+  /** إعادة إنشاء رقم دخول فريد للطالب وعرضه للمدرس */
+  static async regenerateStudentCode(teacherId: number, tenantId: number, studentId: number) {
+    await this.ensureSchema();
+    await this.getStudentById(teacherId, tenantId, studentId);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const studentCode = await this.generateStudentCode(client);
+      await client.query(`UPDATE users SET student_code = $1 WHERE id = $2 AND tenant_id = $3`, [
+        studentCode,
+        studentId,
+        tenantId,
+      ]);
+      await client.query('COMMIT');
+      const student = await this.getStudentById(teacherId, tenantId, studentId);
+      const settings = await this.getRegistrationSettings(tenantId);
+      return {
+        student,
+        credentials: {
+          student_code: studentCode,
+          login_with_code_only: allowsCodeOnlyLogin(settings.registration_mode),
+        },
+      };
+    } catch (e) {
+      await client.query('ROLLBACK');
+      throw e;
+    } finally {
+      client.release();
+    }
+  }
+
+  /** تصدير قائمة الطلاب وأكوادهم (CSV نصي) */
+  static async exportStudentsCsv(
+    teacherId: number,
+    tenantId: number,
+    filters: ListManagedStudentsFilters = {},
+  ): Promise<string> {
+    const data = await this.listStudents(teacherId, tenantId, {
+      ...filters,
+      page: 1,
+      limit: 5000,
+      sort: filters.sort ?? 'student_code',
+      order: filters.order ?? 'asc',
+    });
+    const escape = (v: unknown) => {
+      const s = String(v ?? '');
+      if (/[",\n\r]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+      return s;
+    };
+    const header = [
+      'student_code',
+      'name',
+      'phone',
+      'parent_phone',
+      'grade',
+      'group',
+      'account_status',
+    ].join(',');
+    const lines = data.students.map((s: any) =>
+      [
+        escape(s.student_code),
+        escape(s.name),
+        escape(s.phone),
+        escape(s.parent_phone),
+        escape(s.grade?.name || s.grade_name || ''),
+        escape(s.group?.name || s.group_name || ''),
+        escape(s.account_status),
+      ].join(','),
+    );
+    return `\uFEFF${[header, ...lines].join('\n')}`;
   }
 
   static async resetPassword(
