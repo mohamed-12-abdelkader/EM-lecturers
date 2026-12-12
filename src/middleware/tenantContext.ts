@@ -70,6 +70,19 @@ function isApiLoginPost(req: Request): boolean {
   return path === '/api/login' || path.endsWith('/api/login');
 }
 
+function isAuthTenantBodyPost(req: Request): boolean {
+  if (req.method !== 'POST') return false;
+  const path = (req.originalUrl || '').split('?')[0];
+  return (
+    path === '/api/login' ||
+    path.endsWith('/api/login') ||
+    path === '/api/auth/forgot-password' ||
+    path.endsWith('/api/auth/forgot-password') ||
+    path === '/api/forgot-password' ||
+    path.endsWith('/api/forgot-password')
+  );
+}
+
 function isStudentRegisterPost(req: Request): boolean {
   if (req.method !== 'POST') return false;
   const path = (req.originalUrl || '').split('?')[0];
@@ -83,10 +96,10 @@ function isStudentRegisterPost(req: Request): boolean {
 
 /**
  * When the resolved tenant is `default` (localhost without header, api.* host, root domain),
- * allow POST /api/login JSON body to specify which teacher platform to authenticate against.
+ * allow auth JSON body to specify which teacher platform to authenticate against.
  */
 function loginBodyTenantSlug(req: Request): string | null {
-  if (!isApiLoginPost(req)) return null;
+  if (!isAuthTenantBodyPost(req) && !isApiLoginPost(req)) return null;
   const body = req.body as Record<string, unknown> | undefined;
   if (!body || typeof body !== 'object') return null;
   const raw = body.subdomain ?? body.tenant_subdomain;
@@ -120,17 +133,27 @@ function hostIsLoopbackOrBareLocal(host: string): boolean {
  */
 function tenantSlugFromBrowserOriginOrReferer(req: Request, rootDomain: string): string | null {
   const candidates = [req.get('referer'), req.get('origin')].filter(Boolean) as string[];
+  const roots = String(rootDomain || "")
+    .split(",")
+    .map((d) => d.trim().toLowerCase())
+    .filter(Boolean);
+  // احتياطي لنفس نطاقات البروداكشن المعروفة
+  for (const fallback of ["em-online.online", "emlectures.com"]) {
+    if (!roots.includes(fallback)) roots.push(fallback);
+  }
+
   for (const raw of candidates) {
     try {
       const hostname = new URL(raw).hostname.toLowerCase();
       if (hostname.endsWith('.localhost')) {
         const sub = hostname.slice(0, -'.localhost'.length);
-        if (sub && !RESERVED.has(sub)) return sub.toLowerCase();
+        if (sub && !RESERVED.has(sub) && !sub.includes('.')) return sub.toLowerCase();
       }
-      const root = rootDomain.trim().toLowerCase();
-      if (root && hostname.endsWith(`.${root}`)) {
-        const sub = hostname.slice(0, -(root.length + 1));
-        if (sub && !RESERVED.has(sub)) return sub.toLowerCase();
+      for (const root of roots) {
+        if (hostname.endsWith(`.${root}`)) {
+          const sub = hostname.slice(0, -(root.length + 1));
+          if (sub && !RESERVED.has(sub) && !sub.includes('.')) return sub.toLowerCase();
+        }
       }
     } catch {
       /* malformed URL */
@@ -195,13 +218,18 @@ export const tenantContextMiddleware: RequestHandler = async (req, res, next) =>
     const root = config.TENANT_ROOT_DOMAIN || '';
     let slug = resolveSubdomainFromHost(rawHost, root);
 
-    if (slug === '') {
+    // Host مثل api.em-online.online أو localhost → default/فارغ؛ خذ المنصة من الهيدر أو Origin
+    if (slug === '' || slug === 'default') {
       const headerSlug = (req.get('x-tenant-subdomain') || '').trim().toLowerCase();
-      slug = headerSlug && !RESERVED.has(headerSlug) ? headerSlug : 'default';
+      if (headerSlug && !RESERVED.has(headerSlug)) {
+        slug = headerSlug;
+      } else if (slug === '') {
+        slug = 'default';
+      }
     }
 
-    // Next.js rewrites: browser is tenant.localhost but API sees Host 127.0.0.1 — use Origin / Referer.
-    if (hostIsLoopbackOrBareLocal(rawHost)) {
+    // Browser على منصة المدرس بينما الـ API على api.* أو loopback
+    if (slug === 'default' || hostIsLoopbackOrBareLocal(rawHost)) {
       const fromBrowser = tenantSlugFromBrowserOriginOrReferer(req, root);
       if (fromBrowser && !RESERVED.has(fromBrowser)) slug = fromBrowser;
     }
