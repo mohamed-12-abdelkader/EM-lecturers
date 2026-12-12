@@ -134,6 +134,37 @@ export const ForgotPassword = z.object({
   email: z.string().email(),
 });
 
+/** Student password reset via WhatsApp (technical_support numbers on current tenant). */
+export const ForgotPasswordWhatsApp = z
+  .object({
+    phone: z
+      .string()
+      .trim()
+      .regex(/^\+?[0-9]{8,15}$/, 'Invalid phone number'),
+    subdomain: tenantSlugField,
+    tenant_subdomain: tenantSlugField,
+  })
+  .refine(
+    (data) => {
+      if (data.subdomain && data.tenant_subdomain && data.subdomain !== data.tenant_subdomain) {
+        return false;
+      }
+      return true;
+    },
+    {
+      message: 'subdomain و tenant_subdomain يجب أن يكونا متطابقين إذا أُرسل الاثنان',
+      path: ['subdomain'],
+    },
+  )
+  .refine(
+    (data) => {
+      const slug = data.subdomain ?? data.tenant_subdomain;
+      if (!slug) return true;
+      return !RESERVED_TENANT_SLUGS.has(slug);
+    },
+    { message: 'Invalid subdomain', path: ['subdomain'] },
+  );
+
 export const ResetPassword = z.object({
   token: z.string(),
   password: z.string().min(6),

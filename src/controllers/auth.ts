@@ -6,7 +6,13 @@ import * as jwt from 'jsonwebtoken';
 import { ipKeyGenerator, rateLimit } from 'express-rate-limit';
 import { asyncWrapper, config, sendEmail, HttpError } from '../utils';
 import { validate } from '../middleware/validateReq';
-import { ForgotPassword, Login, ResetPassword, RegisterAdminOrTeacher } from './auth.modules';
+import {
+  ForgotPassword,
+  ForgotPasswordWhatsApp,
+  Login,
+  ResetPassword,
+  RegisterAdminOrTeacher,
+} from './auth.modules';
 import {
   TeacherManagedStudentsService,
   allowsCodeOnlyLogin,
@@ -20,6 +26,7 @@ import {
   readRefreshCookie,
 } from '../services/authSessions';
 import { authMiddleware } from '../middleware/authentication';
+import { StudentWhatsAppPasswordReset } from '../services/studentWhatsAppPasswordReset';
 
 export const router = Router();
 
@@ -54,6 +61,13 @@ const refreshLimiter = rateLimit({
 });
 
 const forgotPasswordLimiter = rateLimit({
+  ...authLimiterOptions,
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  message: { message: 'محاولات كثيرة. حاول مرة أخرى لاحقاً.', code: 'RATE_LIMITED' },
+});
+
+const forgotPasswordWhatsAppLimiter = rateLimit({
   ...authLimiterOptions,
   windowMs: 15 * 60 * 1000,
   limit: 5,
@@ -604,6 +618,50 @@ router.post('/forgot-password', forgotPasswordLimiter, validate(ForgotPassword),
 
   res.status(200).json({ message: 'If user exists, email was sent' });
 });
+
+/**
+ * POST /auth/forgot-password
+ * Student password reset via WhatsApp technical_support for the current teacher platform.
+ */
+router.post(
+  '/auth/forgot-password',
+  forgotPasswordWhatsAppLimiter,
+  validate(ForgotPasswordWhatsApp),
+  asyncWrapper(async (req, res) => {
+    let tenantId = req.tenant!.id;
+    const explicitSlug = (req.body.subdomain ?? req.body.tenant_subdomain) as string | undefined;
+
+    if (tenantId === 1 && explicitSlug) {
+      const tRes = await pool.query<{ id: number }>(
+        `SELECT id FROM tenants WHERE subdomain = $1 AND is_active = TRUE LIMIT 1`,
+        [String(explicitSlug).trim().toLowerCase()],
+      );
+      if (!tRes.rowCount) {
+        return res.status(400).json({
+          success: false,
+          message: 'المنصة غير موجودة أو غير مفعّلة لهذا الـ subdomain',
+          code: 'TENANT_NOT_FOUND',
+        });
+      }
+      tenantId = tRes.rows[0].id;
+    }
+
+    if (tenantId === 1) {
+      return res.status(400).json({
+        success: false,
+        message: 'يرجى فتح رابط منصة المدرس أو إرسال subdomain المنصة',
+        code: 'SUBDOMAIN_REQUIRED',
+      });
+    }
+
+    const result = await StudentWhatsAppPasswordReset.requestReset({
+      tenantId,
+      phone: req.body.phone,
+    });
+
+    res.status(200).json(result);
+  }),
+);
 
 router.post('/reset-password', validate(ResetPassword), async (req, res) => {
   const { token, password } = req.body;
