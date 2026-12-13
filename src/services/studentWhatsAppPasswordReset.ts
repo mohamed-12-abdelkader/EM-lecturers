@@ -132,16 +132,44 @@ export class StudentWhatsAppPasswordReset {
       throw new HttpError(503, 'تعذر إكمال الطلب حالياً. حاول مرة أخرى لاحقاً.');
     }
 
+    const contactPhone = student.phone || params.phone;
     let sessionSlug: string;
     let serviceId: number;
+    let sessionOwner: 'teacher' | 'platform' = 'platform';
     try {
-      const picked = await SessionPoolService.pickSessionForTeacher(
-        TECHNICAL_SUPPORT_BOT_KEY,
-        teacherCtx.teacherId,
-        student.phone || params.phone,
-      );
-      sessionSlug = picked.sessionSlug;
-      serviceId = picked.serviceId;
+      // Prefer teacher-owned technical_support numbers when assigned;
+      // otherwise use the platform support pool (how technical_support_bot is wired today).
+      try {
+        const teacherPick = await SessionPoolService.pickSessionForTeacher(
+          TECHNICAL_SUPPORT_BOT_KEY,
+          teacherCtx.teacherId,
+          contactPhone,
+        );
+        sessionSlug = teacherPick.sessionSlug;
+        serviceId = teacherPick.serviceId;
+        sessionOwner = 'teacher';
+      } catch (teacherPickErr) {
+        const platformPick = await SessionPoolService.pickSession(
+          TECHNICAL_SUPPORT_BOT_KEY,
+          contactPhone,
+        );
+        sessionSlug = platformPick.sessionSlug;
+        serviceId = platformPick.serviceId;
+        sessionOwner = 'platform';
+        logger.info(
+          {
+            tenantId: params.tenantId,
+            teacherId: teacherCtx.teacherId,
+            userId: student.id,
+            teacherPickErr:
+              teacherPickErr instanceof Error
+                ? teacherPickErr.message
+                : String(teacherPickErr),
+            sessionSlug,
+          },
+          'forgot-password-whatsapp: using platform technical_support session',
+        );
+      }
     } catch (err) {
       logger.warn(
         {
@@ -162,7 +190,7 @@ export class StudentWhatsAppPasswordReset {
     try {
       await sendMessage({
         sessionId: sessionSlug,
-        to: student.phone || params.phone,
+        to: contactPhone,
         body,
         metadata: {
           trigger: 'student_forgot_password',
@@ -171,6 +199,7 @@ export class StudentWhatsAppPasswordReset {
           teacher_id: teacherCtx.teacherId,
           tenant_id: params.tenantId,
           user_id: student.id,
+          session_owner: sessionOwner,
           // never include password in metadata/logs
         },
       });
@@ -206,6 +235,7 @@ export class StudentWhatsAppPasswordReset {
         userId: student.id,
         sessionSlug,
         serviceId,
+        sessionOwner,
       },
       'forgot-password-whatsapp: password reset sent via technical_support',
     );
