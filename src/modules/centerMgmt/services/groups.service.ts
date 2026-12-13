@@ -132,10 +132,10 @@ export class StudentsService {
     groupId: number,
     input: {
       full_name: string;
-      phone: string;
+      phone?: string | null;
       parent_phone?: string | null;
       notes?: string | null;
-      payment_status?: SubscriptionStatus;
+      payment_status?: SubscriptionStatus | null;
       amount_paid?: number;
       exemption_reason?: string | null;
     },
@@ -150,7 +150,7 @@ export class StudentsService {
     const student = await StudentsRepository.create({
       teacherId,
       fullName: input.full_name.trim(),
-      phone: input.phone.trim(),
+      phone: input.phone?.trim() || null,
       parentPhone: input.parent_phone?.trim() || null,
       notes: input.notes,
       studentCode: code,

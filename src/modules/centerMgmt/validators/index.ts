@@ -19,11 +19,17 @@ export const UpdateGroupSchema = CreateGroupSchema.partial();
 
 export const CreateStudentSchema = z.object({
   full_name: z.string().min(1).max(200),
-  phone: z.string().min(5).max(30),
-  parent_phone: z.string().min(5).max(30).optional().nullable(),
+  phone: z
+    .union([z.string().min(5).max(30), z.literal(''), z.null()])
+    .optional()
+    .transform((v) => (v ? v : null)),
+  parent_phone: z
+    .union([z.string().min(5).max(30), z.literal(''), z.null()])
+    .optional()
+    .transform((v) => (v ? v : null)),
   notes: z.string().max(5000).optional().nullable(),
-  /** حالة الاشتراك للشهر الحالي عند الإنشاء */
-  payment_status: z.enum(['paid', 'unpaid', 'partial', 'exempt']).optional(),
+  /** حالة الاشتراك للشهر الحالي عند الإنشاء (اختياري) */
+  payment_status: z.enum(['paid', 'unpaid', 'partial', 'exempt']).optional().nullable(),
   amount_paid: z.coerce.number().min(0).optional(),
   exemption_reason: z.string().max(1000).optional().nullable(),
 });
