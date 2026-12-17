@@ -590,6 +590,133 @@ export class TeacherManagedStudentsService {
   }
 
   /**
+   * أرشفة اشتراكات الكورسات ومجموعات الدراسة ثم فصلها،
+   * حتى يختفي الطالب من التقارير والكورسات إلى حين الاستعادة.
+   */
+  static async archiveAndDetachFromPlatform(
+    client: PoolClient,
+    studentIds: number[],
+  ) {
+    if (!studentIds.length) return;
+
+    await this.tryPurgeQuery(
+      client,
+      `INSERT INTO platform_student_enrollment_archive (
+         user_id, course_id, enrolled_at, subscription_status,
+         is_blocked_by_teacher, blocked_at, blocked_by, expires_at, archived_at
+       )
+       SELECT user_id, course_id, enrolled_at, subscription_status,
+              is_blocked_by_teacher, blocked_at, blocked_by, expires_at, NOW()
+       FROM enrollments
+       WHERE user_id = ANY($1::int[])
+       ON CONFLICT (user_id, course_id) DO UPDATE SET
+         enrolled_at = EXCLUDED.enrolled_at,
+         subscription_status = EXCLUDED.subscription_status,
+         is_blocked_by_teacher = EXCLUDED.is_blocked_by_teacher,
+         blocked_at = EXCLUDED.blocked_at,
+         blocked_by = EXCLUDED.blocked_by,
+         expires_at = EXCLUDED.expires_at,
+         archived_at = NOW()`,
+      [studentIds],
+    );
+
+    await this.tryPurgeQuery(
+      client,
+      `DELETE FROM enrollments WHERE user_id = ANY($1::int[])`,
+      [studentIds],
+    );
+
+    await this.tryPurgeQuery(
+      client,
+      `INSERT INTO platform_student_group_archive (
+         student_id, group_id, joined_at, number_in_group, archived_at
+       )
+       SELECT student_id, group_id, joined_at, number_in_group, NOW()
+       FROM group_students
+       WHERE student_id = ANY($1::int[])
+       ON CONFLICT (student_id, group_id) DO UPDATE SET
+         joined_at = EXCLUDED.joined_at,
+         number_in_group = EXCLUDED.number_in_group,
+         archived_at = NOW()`,
+      [studentIds],
+    );
+
+    await this.tryPurgeQuery(
+      client,
+      `DELETE FROM group_students WHERE student_id = ANY($1::int[])`,
+      [studentIds],
+    );
+
+    // إلغاء رسائل أولياء الأمور المجدولة للطالب المحذوف
+    await this.tryPurgeQuery(
+      client,
+      `UPDATE wa_parent_exam_notifications
+       SET status = 'cancelled',
+           skip_reason = COALESCE(skip_reason, 'student_deleted')
+       WHERE student_user_id = ANY($1::int[])
+         AND status = 'scheduled'`,
+      [studentIds],
+    );
+  }
+
+  /** إعادة اشتراكات الكورسات والمجموعات بعد استعادة الحساب من سلة المحذوفات. */
+  static async restoreArchivedMemberships(studentId: number) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      await this.tryPurgeQuery(
+        client,
+        `INSERT INTO enrollments (
+           user_id, course_id, enrolled_at, subscription_status,
+           is_blocked_by_teacher, blocked_at, blocked_by, expires_at
+         )
+         SELECT user_id, course_id, enrolled_at,
+                COALESCE(subscription_status, 'active'),
+                COALESCE(is_blocked_by_teacher, FALSE),
+                blocked_at, blocked_by, expires_at
+         FROM platform_student_enrollment_archive
+         WHERE user_id = $1
+         ON CONFLICT (user_id, course_id) DO NOTHING`,
+        [studentId],
+      );
+
+      await this.tryPurgeQuery(
+        client,
+        `DELETE FROM platform_student_enrollment_archive WHERE user_id = $1`,
+        [studentId],
+      );
+
+      await this.tryPurgeQuery(
+        client,
+        `INSERT INTO group_students (group_id, student_id, joined_at, number_in_group)
+         SELECT a.group_id, a.student_id, COALESCE(a.joined_at, NOW()), a.number_in_group
+         FROM platform_student_group_archive a
+         JOIN study_groups sg ON sg.id = a.group_id
+         WHERE a.student_id = $1
+           AND NOT EXISTS (
+             SELECT 1 FROM group_students gs
+             WHERE gs.group_id = a.group_id AND gs.student_id = a.student_id
+           )`,
+        [studentId],
+      );
+
+      await this.tryPurgeQuery(
+        client,
+        `DELETE FROM platform_student_group_archive WHERE student_id = $1`,
+        [studentId],
+      );
+
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
    * يحذف السجلات المرتبطة بالطالب قبل حذف صف users
    * (خاصة الجداول بدون ON DELETE CASCADE).
    */
@@ -870,27 +997,41 @@ export class TeacherManagedStudentsService {
   }
 
   /**
-   * حذف طالب المنصة = soft-delete (deleted_at).
-   * كل الاشتراكات/الدرجات/المجموعات تبقى — الاستعادة ترجع الحساب كما كان.
+   * حذف طالب المنصة = soft-delete (deleted_at) + فصل من الكورسات والمجموعات.
+   * الاشتراكات تُأرشف وتُستعاد مع الحساب من سلة المحذوفات.
    */
   static async deleteStudent(teacherId: number, tenantId: number, studentId: number) {
     await this.ensureSchema();
     await this.getStudentById(teacherId, tenantId, studentId);
 
-    const del = await pool.query(
-      `UPDATE users
-       SET deleted_at = NOW(),
-           account_status = 'inactive',
-           jti = NULL
-       WHERE id = $1 AND role = 'student' AND tenant_id = $2 AND deleted_at IS NULL
-       RETURNING id`,
-      [studentId, tenantId],
-    );
-    if (!del.rowCount) {
-      throw new HttpError(409, 'تعذر حذف الطالب — قد يكون محذوفاً بالفعل');
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const del = await client.query(
+        `UPDATE users
+         SET deleted_at = NOW(),
+             account_status = 'inactive',
+             jti = NULL
+         WHERE id = $1 AND role = 'student' AND tenant_id = $2 AND deleted_at IS NULL
+         RETURNING id`,
+        [studentId, tenantId],
+      );
+      if (!del.rowCount) {
+        throw new HttpError(409, 'تعذر حذف الطالب — قد يكون محذوفاً بالفعل');
+      }
+
+      await this.archiveAndDetachFromPlatform(client, [studentId]);
+
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
     }
 
-    return { deleted: true, student_id: studentId, soft_deleted: true };
+    return { deleted: true, student_id: studentId, soft_deleted: true, detached_from_courses: true };
   }
 
   /**
@@ -912,21 +1053,39 @@ export class TeacherManagedStudentsService {
       );
     }
 
-    const del = await pool.query(
-      `UPDATE users
-       SET deleted_at = NOW(),
-           account_status = 'inactive',
-           jti = NULL
-       WHERE role = 'student' AND tenant_id = $1 AND deleted_at IS NULL
-       RETURNING id`,
-      [tenantId],
-    );
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
 
-    return {
-      deleted: true,
-      deleted_count: del.rowCount ?? 0,
-      soft_deleted: true,
-    };
+      const del = await client.query<{ id: number }>(
+        `UPDATE users
+         SET deleted_at = NOW(),
+             account_status = 'inactive',
+             jti = NULL
+         WHERE role = 'student' AND tenant_id = $1 AND deleted_at IS NULL
+         RETURNING id`,
+        [tenantId],
+      );
+
+      const ids = del.rows.map((r) => Number(r.id)).filter((id) => id > 0);
+      if (ids.length) {
+        await this.archiveAndDetachFromPlatform(client, ids);
+      }
+
+      await client.query('COMMIT');
+
+      return {
+        deleted: true,
+        deleted_count: ids.length,
+        soft_deleted: true,
+        detached_from_courses: true,
+      };
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   static async findStudentByCode(studentCode: string, tenantId: number) {

@@ -2154,6 +2154,8 @@ export class CourseLevelExamsService {
        FROM course_level_exam_late_access a
        JOIN users u ON u.id = a.student_id
        WHERE a.exam_id = $1
+         AND u.deleted_at IS NULL
+         AND COALESCE(u.account_status, 'active') = 'active'
        ORDER BY a.updated_at DESC`,
       [examId],
     );
@@ -4549,6 +4551,8 @@ export class CourseLevelExamsService {
        FROM course_level_exam_attempts a
        JOIN users u ON a.student_id = u.id
        WHERE a.exam_id = $1 AND a.status = 'submitted'
+         AND u.deleted_at IS NULL
+         AND COALESCE(u.account_status, 'active') = 'active'
          AND ($2::int IS NULL OR ${membershipForAttempt})
        ORDER BY a.student_id, a.submitted_at DESC NULLS LAST, a.id DESC`,
       [examId, groupParam],
@@ -4583,6 +4587,8 @@ export class CourseLevelExamsService {
              JOIN course_level_exam_attempts att ON a.attempt_id = att.id
              JOIN users u ON att.student_id = u.id
              WHERE a.attempt_id = ANY($1::int[])
+               AND u.deleted_at IS NULL
+               AND COALESCE(u.account_status, 'active') = 'active'
              ORDER BY a.question_id ASC`,
             [attemptIds],
           );

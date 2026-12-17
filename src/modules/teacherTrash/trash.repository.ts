@@ -563,7 +563,19 @@ export class TeacherTrashRepository {
        RETURNING u.id`,
       [id, teacherId],
     );
-    return (result.rowCount ?? 0) > 0;
+    if ((result.rowCount ?? 0) <= 0) return false;
+
+    // إعادة اشتراكات الكورسات ومجموعات الدراسة المؤرشفة عند الحذف
+    try {
+      const { TeacherManagedStudentsService } = await import(
+        '../../services/teacherManagedStudents'
+      );
+      await TeacherManagedStudentsService.restoreArchivedMemberships(id);
+    } catch (err) {
+      console.warn('[TeacherTrash] failed to restore archived memberships', err);
+    }
+
+    return true;
   }
 
   /**

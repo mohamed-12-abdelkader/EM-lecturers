@@ -145,12 +145,16 @@ export class NotificationService {
     notificationData: Omit<NotificationData, 'user_id'>,
   ) {
     try {
-      // جلب الطلاب المشتركين في الكورس (نشط وغير محظور فقط)
+      // جلب الطلاب المشتركين في الكورس (نشط وغير محظور فقط — بدون المحذوفين)
       const studentsResult = await pool.query(
-        `SELECT user_id FROM enrollments
-         WHERE course_id = $1
-           AND (subscription_status IS NULL OR subscription_status = 'active')
-           AND (is_blocked_by_teacher IS NULL OR is_blocked_by_teacher = false)`,
+        `SELECT e.user_id
+         FROM enrollments e
+         JOIN users u ON u.id = e.user_id
+         WHERE e.course_id = $1
+           AND u.deleted_at IS NULL
+           AND COALESCE(u.account_status, 'active') = 'active'
+           AND (e.subscription_status IS NULL OR e.subscription_status = 'active')
+           AND (e.is_blocked_by_teacher IS NULL OR e.is_blocked_by_teacher = false)`,
         [courseId],
       );
 
@@ -1439,7 +1443,12 @@ export class NotificationService {
     try {
       // جلب جميع الطلاب المشتركين في الكورس
       const studentsResult = await pool.query(
-        'SELECT user_id FROM enrollments WHERE course_id = $1',
+        `SELECT e.user_id
+         FROM enrollments e
+         JOIN users u ON u.id = e.user_id
+         WHERE e.course_id = $1
+           AND u.deleted_at IS NULL
+           AND COALESCE(u.account_status, 'active') = 'active'`,
         [courseId],
       );
 

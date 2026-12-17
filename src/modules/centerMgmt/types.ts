@@ -86,6 +86,8 @@ export interface TcQrCodeRow {
   updated_at: Date;
 }
 
+export type BillingMonthStatus = 'open' | 'closed';
+
 export interface TcBillingMonthRow {
   id: number;
   teacher_id: number;
@@ -94,7 +96,21 @@ export interface TcBillingMonthRow {
   opened_at: Date;
   opened_by: number | null;
   notes: string | null;
+  status?: BillingMonthStatus;
+  closed_at?: Date | null;
+  closed_by?: number | null;
   created_at: Date;
+}
+
+export type AttendanceMode = 'group_schedule' | 'flexible_weekly';
+
+export interface TcCenterSettings {
+  teacher_id: number;
+  attendance_mode: AttendanceMode;
+  weekly_required_sessions: number;
+  week_starts_on: number;
+  created_at?: Date;
+  updated_at?: Date;
 }
 
 export interface TcSubscriptionRow {
@@ -111,7 +127,7 @@ export interface TcSubscriptionRow {
   exemption_reason: string | null;
   created_at: Date;
   updated_at: Date;
-  deleted_at: Date | null;
+  deleted_at?: Date | null;
 }
 
 export interface TcSubscriptionListItem extends TcSubscriptionRow {

@@ -15,14 +15,91 @@ export class SubscriptionsRepository {
     notes?: string | null;
   }): Promise<TcBillingMonthRow> {
     const result = await pool.query<TcBillingMonthRow>(
-      `INSERT INTO tc_billing_months (teacher_id, year, month, opened_by, notes)
-       VALUES ($1, $2, $3, $4, $5)
+      `INSERT INTO tc_billing_months (teacher_id, year, month, opened_by, notes, status)
+       VALUES ($1, $2, $3, $4, $5, 'open')
        ON CONFLICT (teacher_id, year, month)
-       DO UPDATE SET notes = COALESCE(EXCLUDED.notes, tc_billing_months.notes)
+       DO UPDATE SET
+         notes = COALESCE(EXCLUDED.notes, tc_billing_months.notes),
+         status = CASE
+           WHEN tc_billing_months.status = 'closed' THEN tc_billing_months.status
+           ELSE 'open'
+         END
        RETURNING *`,
       [input.teacherId, input.year, input.month, input.openedBy ?? null, input.notes ?? null],
     );
     return result.rows[0];
+  }
+
+  static async closeMonth(input: {
+    teacherId: number;
+    year: number;
+    month: number;
+    closedBy?: number | null;
+  }): Promise<TcBillingMonthRow | null> {
+    const result = await pool.query<TcBillingMonthRow>(
+      `UPDATE tc_billing_months
+       SET status = 'closed',
+           closed_at = NOW(),
+           closed_by = $4
+       WHERE teacher_id = $1 AND year = $2 AND month = $3 AND status = 'open'
+       RETURNING *`,
+      [input.teacherId, input.year, input.month, input.closedBy ?? null],
+    );
+    return result.rows[0] ?? null;
+  }
+
+  /** Insert subscription only if missing — never overwrite historical amounts. */
+  static async ensureSubscription(input: {
+    teacherId: number;
+    studentId: number;
+    groupId: number;
+    year: number;
+    month: number;
+    status: SubscriptionStatus;
+    amountDue: number;
+    amountPaid?: number;
+    exemptionReason?: string | null;
+  }): Promise<{ row: TcSubscriptionRow; created: boolean }> {
+    const existing = await this.findForStudentMonth(
+      input.teacherId,
+      input.studentId,
+      input.groupId,
+      input.year,
+      input.month,
+    );
+    if (existing) {
+      return { row: existing, created: false };
+    }
+
+    const amountPaid = input.amountPaid ?? 0;
+    const remaining =
+      input.status === 'exempt' || input.status === 'paid'
+        ? 0
+        : Math.max(0, input.amountDue - amountPaid);
+
+    const result = await pool.query<TcSubscriptionRow>(
+      `INSERT INTO tc_monthly_subscriptions (
+         teacher_id, student_id, group_id, year, month,
+         status, amount_due, amount_paid, remaining, exemption_reason
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+       ON CONFLICT (student_id, group_id, year, month)
+       DO UPDATE SET deleted_at = NULL
+       RETURNING *`,
+      [
+        input.teacherId,
+        input.studentId,
+        input.groupId,
+        input.year,
+        input.month,
+        input.status,
+        input.amountDue,
+        amountPaid,
+        remaining,
+        input.exemptionReason ?? null,
+      ],
+    );
+
+    return { row: result.rows[0], created: true };
   }
 
   static async listMonths(teacherId: number): Promise<TcBillingMonthRow[]> {

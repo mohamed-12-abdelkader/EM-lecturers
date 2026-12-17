@@ -6,10 +6,12 @@ import { getTeacherId, resolveTeacherId } from '../middleware/access';
 import { AttendanceService, DashboardService } from '../services/attendance.service';
 import { ExamsService } from '../services/exams.service';
 import { GroupsService, StudentsService } from '../services/groups.service';
+import { SettingsService } from '../services/settings.service';
 import { PaymentsService, SubscriptionsService } from '../services/subscriptions.service';
 import {
   BulkAttendanceSchema,
   BulkUpdateSubscriptionsSchema,
+  CloseAndOpenNextMonthSchema,
   CreateGroupExamSchema,
   CreateGroupSchema,
   CreatePaymentSchema,
@@ -17,6 +19,7 @@ import {
   ManualAttendanceSchema,
   OpenBillingMonthSchema,
   ScanAttendanceSchema,
+  UpdateCenterSettingsSchema,
   UpdateExamGradeSchema,
   UpdateGroupExamSchema,
   UpdateGroupSchema,
@@ -567,6 +570,35 @@ centerRouter.delete(
   }),
 );
 
+// ========== Settings ==========
+centerRouter.get(
+  '/settings',
+  asyncWrapper(async (req: Request, res: Response) => {
+    const data = await SettingsService.get(getTeacherId(req));
+    res.json({ success: true, data });
+  }),
+);
+
+centerRouter.patch(
+  '/settings',
+  asyncWrapper(async (req: Request, res: Response) => {
+    const parsed = UpdateCenterSettingsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        success: false,
+        message: 'بيانات غير صالحة',
+        errors: parsed.error.flatten(),
+      });
+    }
+    try {
+      const data = await SettingsService.update(getTeacherId(req), actorId(req), parsed.data);
+      res.json({ success: true, message: 'تم تحديث إعدادات السنتر', data });
+    } catch (error) {
+      handleServiceError(res, error);
+    }
+  }),
+);
+
 // ========== Billing ==========
 centerRouter.get(
   '/billing/months',
@@ -626,6 +658,56 @@ centerRouter.get(
       search,
     });
     res.json({ success: true, data });
+  }),
+);
+
+centerRouter.post(
+  '/billing/months/:year/:month/close',
+  asyncWrapper(async (req: Request, res: Response) => {
+    const year = Number(req.params.year);
+    const month = Number(req.params.month);
+    if (Number.isNaN(year) || Number.isNaN(month) || month < 1 || month > 12) {
+      return res.status(400).json({ success: false, message: 'شهر أو سنة غير صالحة' });
+    }
+    try {
+      const data = await SubscriptionsService.closeMonth(
+        getTeacherId(req),
+        actorId(req),
+        year,
+        month,
+      );
+      res.json({ success: true, message: 'تم إغلاق الشهر المالي', data });
+    } catch (error) {
+      handleServiceError(res, error);
+    }
+  }),
+);
+
+centerRouter.post(
+  '/billing/months/close-and-open-next',
+  asyncWrapper(async (req: Request, res: Response) => {
+    const parsed = CloseAndOpenNextMonthSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        success: false,
+        message: 'بيانات غير صالحة',
+        errors: parsed.error.flatten(),
+      });
+    }
+    try {
+      const data = await SubscriptionsService.closeAndOpenNext(
+        getTeacherId(req),
+        actorId(req),
+        parsed.data,
+      );
+      res.json({
+        success: true,
+        message: 'تم إنهاء الشهر وبدء شهر جديد',
+        data,
+      });
+    } catch (error) {
+      handleServiceError(res, error);
+    }
   }),
 );
 
@@ -872,6 +954,67 @@ centerRouter.get(
       });
     }
     const data = await AttendanceService.groupSummary(getTeacherId(req), groupId, from, to);
+    res.json({ success: true, data });
+  }),
+);
+
+centerRouter.get(
+  '/attendance/weekly',
+  asyncWrapper(async (req: Request, res: Response) => {
+    const weekStart =
+      typeof req.query.week_start === 'string' ? req.query.week_start : undefined;
+    const groupId = parseNumberInput(req.query.group_id as string) ?? undefined;
+    const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+    const data = await AttendanceService.weeklyBoard(getTeacherId(req), {
+      week_start: weekStart,
+      group_id: groupId ?? undefined,
+      search,
+    });
+    res.json({ success: true, data });
+  }),
+);
+
+centerRouter.get(
+  '/reports/attendance/stats',
+  asyncWrapper(async (req: Request, res: Response) => {
+    const from = typeof req.query.from === 'string' ? req.query.from : undefined;
+    const to = typeof req.query.to === 'string' ? req.query.to : undefined;
+    if (!from || !to) {
+      return res.status(400).json({ success: false, message: 'from و to مطلوبان' });
+    }
+    const groupId = parseNumberInput(req.query.group_id as string) ?? undefined;
+    const data = await AttendanceService.periodStats(getTeacherId(req), {
+      from,
+      to,
+      group_id: groupId ?? undefined,
+    });
+    res.json({ success: true, data });
+  }),
+);
+
+centerRouter.get(
+  '/reports/attendance/rankings',
+  asyncWrapper(async (req: Request, res: Response) => {
+    const from = typeof req.query.from === 'string' ? req.query.from : undefined;
+    const to = typeof req.query.to === 'string' ? req.query.to : undefined;
+    if (!from || !to) {
+      return res.status(400).json({ success: false, message: 'from و to مطلوبان' });
+    }
+    const orderByRaw = typeof req.query.order_by === 'string' ? req.query.order_by : 'most_present';
+    const allowedOrders = ['most_present', 'most_absent', 'highest_rate', 'lowest_rate'] as const;
+    type OrderBy = (typeof allowedOrders)[number];
+    const orderBy: OrderBy = (allowedOrders as readonly string[]).includes(orderByRaw)
+      ? (orderByRaw as OrderBy)
+      : 'most_present';
+
+    const data = await AttendanceService.rankings(getTeacherId(req), {
+      from,
+      to,
+      group_id: parseNumberInput(req.query.group_id as string) ?? undefined,
+      order_by: orderBy,
+      limit: parseNumberInput(req.query.limit as string) ?? 50,
+      search: typeof req.query.search === 'string' ? req.query.search : undefined,
+    });
     res.json({ success: true, data });
   }),
 );

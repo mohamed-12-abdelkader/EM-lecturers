@@ -90,17 +90,20 @@ export const ManualAttendanceSchema = z.object({
   attendance_date: z.string().min(8).max(20),
   status: z.enum(['present', 'absent', 'late', 'excused']),
   notes: z.string().max(1000).optional().nullable(),
+  allow_exception: z.boolean().optional(),
 });
 
 export const BulkAttendanceSchema = z.object({
   group_id: z.coerce.number().int().positive(),
   attendance_date: z.string().min(8).max(20),
+  allow_exception: z.boolean().optional(),
   records: z
     .array(
       z.object({
         student_id: z.coerce.number().int().positive(),
         status: z.enum(['present', 'absent', 'late', 'excused']),
         notes: z.string().max(1000).optional().nullable(),
+        allow_exception: z.boolean().optional(),
       }),
     )
     .min(1)
@@ -114,8 +117,22 @@ export const ScanAttendanceSchema = z.object({
   attendance_date: z.string().min(8).max(20).optional(),
   status: z.enum(['present', 'late']).optional(),
   notes: z.string().max(1000).optional().nullable(),
+  allow_exception: z.boolean().optional(),
 }).refine((d) => Boolean(d.qr_token || d.qr_payload), {
   message: 'qr_token or qr_payload is required',
+});
+
+export const UpdateCenterSettingsSchema = z.object({
+  attendance_mode: z.enum(['group_schedule', 'flexible_weekly']).optional(),
+  weekly_required_sessions: z.coerce.number().int().min(1).max(14).optional(),
+  week_starts_on: z.coerce.number().int().min(0).max(6).optional(),
+});
+
+export const CloseAndOpenNextMonthSchema = z.object({
+  year: z.coerce.number().int().min(2000).max(2100),
+  month: z.coerce.number().int().min(1).max(12),
+  notes: z.string().max(2000).optional().nullable(),
+  default_status: z.enum(['paid', 'unpaid', 'partial', 'exempt']).optional(),
 });
 
 const examGradeItemSchema = z.object({

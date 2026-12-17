@@ -164,7 +164,10 @@ async function audienceFromExam(exam: QueryResultRow): Promise<StudentState[]> {
      FROM enrollments en
      JOIN users u ON u.id = en.user_id
      ${ATTEMPT_LATERAL}
-     WHERE en.course_id = $2 AND u.role = 'student'
+     WHERE en.course_id = $2
+       AND u.role = 'student'
+       AND u.deleted_at IS NULL
+       AND COALESCE(u.account_status, 'active') = 'active'
      ORDER BY u.name ASC`,
     [exam.id, exam.course_id],
   );
