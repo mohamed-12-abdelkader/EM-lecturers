@@ -568,7 +568,7 @@ export class TeacherTrashRepository {
     // إعادة اشتراكات الكورسات ومجموعات الدراسة المؤرشفة عند الحذف
     try {
       const { TeacherManagedStudentsService } = await import(
-        '../../services/teacherManagedStudents'
+        '../../services/teacherManagedStudents.js'
       );
       await TeacherManagedStudentsService.restoreArchivedMemberships(id);
     } catch (err) {
