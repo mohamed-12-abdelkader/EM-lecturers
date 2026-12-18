@@ -311,6 +311,7 @@ export class StudentsRepository {
         enrollment_status: EnrollmentStatus;
         member_no: number | null;
         group_student_id: number | null;
+        qr_token: string | null;
       }
     >
   > {
@@ -319,12 +320,15 @@ export class StudentsRepository {
         enrolled_at: string;
         enrollment_status: EnrollmentStatus;
         member_no: number | null;
+        qr_token: string | null;
       }
     >(
-      `SELECT st.*, sg.enrolled_at, sg.status AS enrollment_status, sg.member_no
+      `SELECT st.*, sg.enrolled_at, sg.status AS enrollment_status, sg.member_no,
+              qr.qr_token
        FROM tc_student_groups sg
        JOIN tc_students st ON st.id = sg.student_id AND st.deleted_at IS NULL
        JOIN tc_groups g ON g.id = sg.group_id AND g.teacher_id = $2 AND g.deleted_at IS NULL
+       LEFT JOIN tc_qr_codes qr ON qr.student_id = st.id
        WHERE sg.group_id = $1 AND sg.deleted_at IS NULL AND sg.status = 'active'
        ORDER BY sg.member_no ASC NULLS LAST, st.full_name ASC`,
       [groupId, teacherId],
@@ -332,6 +336,7 @@ export class StudentsRepository {
     return result.rows.map((row) => ({
       ...row,
       group_student_id: row.member_no,
+      qr_token: row.qr_token ?? null,
       // اعرض كود السنتر المخزّن (4 أرقام)، مع fallback لـ member_no للسجلات القديمة
       student_code:
         row.student_code && String(row.student_code).trim()
