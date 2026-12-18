@@ -136,20 +136,26 @@ export function formatParentCardText(card: PublicStudentCard, qrToken: string): 
   return `بطاقة ولي الأمر\nالطالب: ${card.student.full_name}\nالكود: ${card.student.student_code}\nحضر ${totals.lectures_attended} · غاب ${totals.absent}${tokenLine}`;
 }
 
+/**
+ * QR الطباعة/الحضور = الـ UUID فقط.
+ * النص الطويل (بطاقة ولي الأمر) كان بيخلّي المربعات صغيرة جداً ومش بتتقرأ بكاميرا ضعيفة.
+ * بيانات ولي الأمر تبقى عبر الصفحة العامة بالـ token، مش جوّه الـ QR.
+ */
 export async function buildStudentQr(
   qrToken: string,
-  card?: PublicStudentCard | null,
+  _card?: PublicStudentCard | null,
 ): Promise<{
   payload: string;
   qrImageBase64: string;
 }> {
-  const payload = card
-    ? formatParentCardText(card, qrToken)
-    : `بطاقة ولي الأمر\n${PARENT_CARD_TOKEN_LABEL}: ${qrToken}`;
+  const payload = String(qrToken || '')
+    .trim()
+    .toLowerCase();
   const qrImageBase64 = await QRCode.toDataURL(payload, {
-    margin: 1,
-    width: 400,
-    errorCorrectionLevel: 'M',
+    margin: 4,
+    width: 1024,
+    errorCorrectionLevel: 'H',
+    color: { dark: '#000000', light: '#FFFFFF' },
   });
   return { payload, qrImageBase64 };
 }
