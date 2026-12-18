@@ -10,6 +10,7 @@ import { ChatService } from './services/chat';
 import { GameService } from './services/GameService';
 // Support assistant: REST /api/support — intent-aware replies
 import { ScientificChatbotService } from './services/scientificChatbot';
+import { ScientificKnowledgeProcessingService } from './modules/scientificSupport/knowledgeProcessing.service';
 import { router as packageSubjectLessonsRouter } from './controllers/packageSubjectLessons';
 import { router as packageSubjectExamsRouter } from './controllers/packageSubjectExams';
 import { router as packageSubjectItemsRouter } from './controllers/packageSubjectItems'; // Assuming this import is needed for packageSubjectItemsRouter
@@ -71,6 +72,8 @@ const startServer = async () => {
       logger.info('Initializing Milvus collection for scientific chatbot...');
       await ScientificChatbotService.initializeCollection();
       logger.info('✅ Scientific chatbot collection initialized');
+      await ScientificKnowledgeProcessingService.initializeCollection();
+      logger.info('✅ Scientific knowledge collection initialized');
     } catch (milvusError: any) {
       logger.warn('⚠️  Failed to initialize Milvus:', milvusError.message);
       logger.warn(

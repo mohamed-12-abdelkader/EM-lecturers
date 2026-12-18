@@ -85,6 +85,7 @@ import { router as courseLevelExamQuestionsRouter } from './controllers/courseLe
 import { router as courseAccessRouter } from './controllers/courseAccess';
 import { router as courseEnrollmentsRouter } from './controllers/courseEnrollments';
 import { router as scientificChatbotRouter } from './controllers/scientificChatbot';
+import { scientificSupportRouter } from './modules/scientificSupport/controller';
 import { gameRoutes } from './routes/game';
 import { router as packageSubjectAssignmentsRouter } from './controllers/packageSubjectAssignments';
 import { router as packageSubjectVideosRouter } from './controllers/packageSubjectVideos';
@@ -245,6 +246,7 @@ router.use('/questions', courseLevelExamQuestionsRouter);
 router.use('/', courseAccessRouter);
 router.use('/', courseEnrollmentsRouter);
 router.use('/scientific-chatbot', scientificChatbotRouter);
+router.use('/scientific-support', scientificSupportRouter);
 router.use('/', gameRoutes);
 router.use('/custom-sheets', customSheetsRouter);
 router.use('/', teacherPermissionsAdminRouter);

@@ -5,6 +5,7 @@ import { chunkText } from '../utils/textChunking';
 import { config, logger } from '../utils';
 import fs from 'fs/promises';
 import path from 'path';
+import { ScientificRetrievalService } from '../modules/scientificSupport/retrieval.service';
 
 
 export interface CourseContentFile {
@@ -535,10 +536,54 @@ Standalone question:`;
     return fallback;
   }
 
-  static async retrieveCourseChunks(
+  /**
+   * Prefer hierarchical scientific knowledge (admin + teacher files),
+   * then fall back to legacy course_content_files / Milvus collection.
+   */
+  private static async retrieveHierarchicalOrLegacy(
+    rewrittenQuestion: string,
+    teacherId: number,
+    opts: { courseId?: number; limit?: number } = {},
+  ) {
+    const limit = opts.limit ?? 5;
+    try {
+      const hierarchical = await ScientificRetrievalService.retrieveForTeacher(
+        rewrittenQuestion,
+        teacherId,
+        { limit },
+      );
+      if (hierarchical.length > 0) {
+        return hierarchical.map((chunk) => ({
+          score: chunk.score,
+          chunk_text: chunk.chunk_text,
+          teacher_id: teacherId,
+          course_id: opts.courseId ?? 0,
+          file_id: chunk.file_id,
+          chunk_index: chunk.chunk_index,
+          subject_id: chunk.subject_id,
+          lesson_id: chunk.lesson_id,
+          owner_type: chunk.owner_type,
+          owner_id: chunk.owner_id,
+        }));
+      }
+    } catch (err: any) {
+      logger.warn(
+        { err: err?.message },
+        'Hierarchical scientific retrieval failed — trying legacy',
+      );
+    }
+
+    if (opts.courseId != null && opts.courseId > 0) {
+      return this.retrieveLegacyCourseChunks(rewrittenQuestion, teacherId, opts.courseId, limit);
+    }
+    return this.retrieveLegacyTeacherChunks(rewrittenQuestion, teacherId, limit);
+  }
+
+  private static async retrieveLegacyCourseChunks(
     rewrittenQuestion: string,
     teacherId: number,
     courseId: number,
+    limit: number,
   ) {
     try {
       const questionEmbedding =
@@ -549,7 +594,7 @@ Standalone question:`;
           questionEmbedding,
           teacherId,
           courseId,
-          3,
+          limit,
         );
       } catch (milvusError: any) {
         if (!this.isServiceUnavailableError(milvusError)) throw milvusError;
@@ -562,7 +607,7 @@ Standalone question:`;
           query: rewrittenQuestion,
           teacherId,
           courseId,
-          limit: 3,
+          limit,
         });
       }
     } catch (embedError: any) {
@@ -575,14 +620,15 @@ Standalone question:`;
         query: rewrittenQuestion,
         teacherId,
         courseId,
-        limit: 3,
+        limit,
       });
     }
   }
 
-  static async retrieveTeacherChunks(
+  private static async retrieveLegacyTeacherChunks(
     rewrittenQuestion: string,
     teacherId: number,
+    limit: number,
   ) {
     try {
       const questionEmbedding =
@@ -592,7 +638,7 @@ Standalone question:`;
           this.COLLECTION_NAME,
           questionEmbedding,
           teacherId,
-          3,
+          limit,
         );
       } catch (milvusError: any) {
         if (!this.isServiceUnavailableError(milvusError)) throw milvusError;
@@ -604,7 +650,7 @@ Standalone question:`;
         return this.searchChunksFromPostgres({
           query: rewrittenQuestion,
           teacherId,
-          limit: 3,
+          limit,
         });
       }
     } catch (embedError: any) {
@@ -616,9 +662,29 @@ Standalone question:`;
       return this.searchChunksFromPostgres({
         query: rewrittenQuestion,
         teacherId,
-        limit: 3,
+        limit,
       });
     }
+  }
+
+  static async retrieveCourseChunks(
+    rewrittenQuestion: string,
+    teacherId: number,
+    courseId: number,
+  ) {
+    return this.retrieveHierarchicalOrLegacy(rewrittenQuestion, teacherId, {
+      courseId,
+      limit: 5,
+    });
+  }
+
+  static async retrieveTeacherChunks(
+    rewrittenQuestion: string,
+    teacherId: number,
+  ) {
+    return this.retrieveHierarchicalOrLegacy(rewrittenQuestion, teacherId, {
+      limit: 5,
+    });
   }
 
   static async answerQuestion(
@@ -642,13 +708,17 @@ Standalone question:`;
       );
 
       if (similarChunks.length === 0) {
-        return { answer: 'لا يمكنني العثور على هذه المعلومات في مواد الدورة التدريبية.', retrievedChunks: [] };
+        return {
+          answer:
+            'المعلومة غير متوفرة في المصادر العلمية المتاحة. لم أجد محتوى كافياً في ملفات الشرح المرتبطة بمنصة المدرس.',
+          retrievedChunks: [],
+        };
       }
 
       const retrievedChunksText = similarChunks.map((chunk, index) => `[${index + 1}]\n${chunk.chunk_text}`).join('\n\n');
       const ragPrompt = `You are an educational scientific tutor for the EM-Academy platform.
 Answer in the SAME language as the student's question.
-Use ONLY the provided study material to determine the answer. Do NOT add explanations unless asked.
+Use ONLY the provided study material. If the material does not contain the answer, say clearly that the information is not available in the scientific sources. Do NOT invent facts.
 
 Study Material:
 ${retrievedChunksText}
@@ -728,13 +798,17 @@ ${rewrittenQuestion}`;
       );
 
       if (similarChunks.length === 0) {
-        return { answer: 'لا يمكنني العثور على هذه المعلومات في مواد الدورة التدريبية.', retrievedChunks: [] };
+        return {
+          answer:
+            'المعلومة غير متوفرة في المصادر العلمية المتاحة. لم أجد محتوى كافياً في ملفات الشرح المرتبطة بمنصة المدرس.',
+          retrievedChunks: [],
+        };
       }
 
       const retrievedChunksText = similarChunks.map((chunk, index) => `[${index + 1}]\n${chunk.chunk_text}`).join('\n\n');
       const ragPrompt = `You are an educational scientific tutor for the EM-Academy platform.
 Answer in the SAME language as the student's question.
-Use ONLY the provided study material to determine the answer. Do NOT add explanations unless asked.
+Use ONLY the provided study material. If the material does not contain the answer, say clearly that the information is not available in the scientific sources. Do NOT invent facts.
 
 Study Material:
 ${retrievedChunksText}

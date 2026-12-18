@@ -285,10 +285,13 @@ export class StudentsRepository {
         name: string;
         status: EnrollmentStatus;
         member_no: number | null;
+        grade_name: string | null;
       }>(
-        `SELECT g.id, g.name, sg.status, sg.member_no
+        `SELECT g.id, g.name, sg.status, sg.member_no,
+                gr.name AS grade_name
          FROM tc_student_groups sg
          JOIN tc_groups g ON g.id = sg.group_id AND g.deleted_at IS NULL
+         LEFT JOIN grades gr ON gr.id = g.grade_id
          WHERE sg.student_id = $1 AND sg.deleted_at IS NULL`,
         [student.id],
       );

@@ -7,6 +7,7 @@ import { AttendanceService, DashboardService } from '../services/attendance.serv
 import { ExamsService } from '../services/exams.service';
 import { GroupsService, StudentsService } from '../services/groups.service';
 import { SettingsService } from '../services/settings.service';
+import { CardDesignService } from '../services/cardDesign.service';
 import { PaymentsService, SubscriptionsService } from '../services/subscriptions.service';
 import {
   BulkAttendanceSchema,
@@ -25,6 +26,7 @@ import {
   UpdateGroupSchema,
   UpdateStudentSchema,
   UpdateSubscriptionSchema,
+  UpsertCardDesignSchema,
   UpsertExamGradesSchema,
 } from '../validators';
 
@@ -564,6 +566,51 @@ centerRouter.delete(
     try {
       await StudentsService.unenroll(getTeacherId(req), actorId(req), studentId, groupId);
       res.json({ success: true, message: 'تم إزالة الطالب من المجموعة' });
+    } catch (error) {
+      handleServiceError(res, error);
+    }
+  }),
+);
+
+// ========== Student Card Design ==========
+centerRouter.get(
+  '/card-design',
+  asyncWrapper(async (req: Request, res: Response) => {
+    const data = await CardDesignService.get(getTeacherId(req));
+    res.json({ success: true, data });
+  }),
+);
+
+centerRouter.put(
+  '/card-design',
+  asyncWrapper(async (req: Request, res: Response) => {
+    const parsed = UpsertCardDesignSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        success: false,
+        message: 'بيانات التصميم غير صالحة',
+        errors: parsed.error.flatten(),
+      });
+    }
+    try {
+      const data = await CardDesignService.upsert(
+        getTeacherId(req),
+        actorId(req),
+        parsed.data,
+      );
+      res.json({ success: true, message: 'تم حفظ تصميم الكارت', data });
+    } catch (error) {
+      handleServiceError(res, error);
+    }
+  }),
+);
+
+centerRouter.delete(
+  '/card-design',
+  asyncWrapper(async (req: Request, res: Response) => {
+    try {
+      const data = await CardDesignService.remove(getTeacherId(req), actorId(req));
+      res.json({ success: true, message: 'تم حذف تصميم الكارت', data });
     } catch (error) {
       handleServiceError(res, error);
     }

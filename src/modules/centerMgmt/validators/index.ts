@@ -170,3 +170,29 @@ export const UpdateExamGradeSchema = z
   .refine((d) => d.score !== undefined || d.is_absent !== undefined || d.notes !== undefined, {
     message: 'أرسل score أو is_absent أو notes',
   });
+
+const cardLayoutFieldSchema = z.object({
+  id: z.string().min(1).max(64),
+  type: z.enum(['name', 'grade', 'group', 'code', 'qr', 'barcode', 'label']),
+  x: z.coerce.number(),
+  y: z.coerce.number(),
+  w: z.coerce.number(),
+  h: z.coerce.number(),
+  fontSize: z.coerce.number().optional(),
+  color: z.string().max(32).optional(),
+  align: z.enum(['right', 'center', 'left']).optional(),
+  fontFamily: z.string().max(80).optional(),
+  fontWeight: z.enum(['normal', 'bold']).optional(),
+  bgColor: z.string().max(32).optional().nullable(),
+  label: z.string().max(120).optional().nullable(),
+  maxChars: z.coerce.number().optional().nullable(),
+});
+
+export const UpsertCardDesignSchema = z.object({
+  background_url: z.string().min(1).max(2000),
+  background_width_px: z.coerce.number().int().positive().optional().nullable(),
+  background_height_px: z.coerce.number().int().positive().optional().nullable(),
+  aspect_ratio: z.coerce.number().positive().optional().nullable(),
+  layout_json: z.array(cardLayoutFieldSchema).max(40).optional(),
+  cards_per_page: z.coerce.number().int().optional(),
+});

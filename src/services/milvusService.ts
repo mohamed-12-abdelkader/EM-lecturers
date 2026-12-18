@@ -426,6 +426,164 @@ export class MilvusService {
       return false;
     }
   }
+
+  /**
+   * Create collection for hierarchical scientific knowledge (admin + teacher files).
+   */
+  static async createScientificKnowledgeCollection(config: MilvusCollectionConfig): Promise<void> {
+    const client = await this.getClient();
+    const { collectionName, dimension, metricType = this.DEFAULT_METRIC } = config;
+
+    const exists = await client.hasCollection({ collection_name: collectionName });
+    if (exists.value) {
+      logger.info(`Collection ${collectionName} already exists`);
+      return;
+    }
+
+    const schema = [
+      {
+        name: 'id',
+        description: 'Chunk ID',
+        data_type: DataType.Int64,
+        is_primary_key: true,
+        autoID: true,
+      },
+      {
+        name: 'chunk_text',
+        description: 'Text content of the chunk',
+        data_type: DataType.VarChar,
+        max_length: 10000,
+      },
+      {
+        name: 'vector',
+        description: 'Embedding vector',
+        data_type: DataType.FloatVector,
+        dim: dimension,
+      },
+      { name: 'subject_id', description: 'Subject ID', data_type: DataType.Int64 },
+      { name: 'lesson_id', description: 'Lesson ID', data_type: DataType.Int64 },
+      { name: 'owner_type', description: '0=admin 1=teacher', data_type: DataType.Int64 },
+      { name: 'owner_id', description: 'Owner user ID', data_type: DataType.Int64 },
+      { name: 'file_id', description: 'File ID', data_type: DataType.Int64 },
+      { name: 'chunk_index', description: 'Chunk index', data_type: DataType.Int64 },
+    ];
+
+    await client.createCollection({
+      collection_name: collectionName,
+      fields: schema,
+    });
+
+    await client.createIndex({
+      collection_name: collectionName,
+      field_name: 'vector',
+      index_name: 'vector_index',
+      index_type: 'HNSW',
+      params: { efConstruction: 200, M: 16 },
+      metric_type: metricType,
+    });
+
+    await client.loadCollectionSync({ collection_name: collectionName });
+    logger.info(`✅ Created scientific knowledge collection: ${collectionName}`);
+  }
+
+  static async insertScientificChunks(
+    collectionName: string,
+    chunks: Array<{
+      chunk_text: string;
+      vector: number[];
+      subject_id: number;
+      lesson_id: number;
+      owner_type: number;
+      owner_id: number;
+      file_id: number;
+      chunk_index: number;
+    }>,
+  ): Promise<void> {
+    if (!chunks.length) return;
+    const client = await this.getClient();
+    await client.insert({
+      collection_name: collectionName,
+      data: chunks,
+    });
+    logger.info(`✅ Inserted ${chunks.length} scientific chunks into ${collectionName}`);
+  }
+
+  static async searchScientificChunks(
+    collectionName: string,
+    queryVector: number[],
+    teacherId: number,
+    subjectIds: number[],
+    limit: number = 5,
+  ): Promise<
+    Array<{
+      score: number;
+      chunk_text: string;
+      subject_id: number;
+      lesson_id: number;
+      owner_type: number;
+      owner_id: number;
+      file_id: number;
+      chunk_index: number;
+    }>
+  > {
+    if (!subjectIds.length) return [];
+    const client = await this.getClient();
+    const subjectFilter = subjectIds.map((id) => `subject_id == ${Number(id)}`).join(' || ');
+    const filter = `(${subjectFilter}) && (owner_type == 0 || (owner_type == 1 && owner_id == ${Number(teacherId)}))`;
+
+    const results = await client.search({
+      collection_name: collectionName,
+      data: [queryVector],
+      limit,
+      filter,
+      output_fields: [
+        'chunk_text',
+        'subject_id',
+        'lesson_id',
+        'owner_type',
+        'owner_id',
+        'file_id',
+        'chunk_index',
+      ],
+      params: { ef: 64 },
+    });
+
+    if (!results.results || results.status.error_code !== 'Success' || results.results.length === 0) {
+      return [];
+    }
+
+    return results.results.map((result: any) => ({
+      score: result.score,
+      chunk_text: result.chunk_text,
+      subject_id: result.subject_id,
+      lesson_id: result.lesson_id,
+      owner_type: result.owner_type,
+      owner_id: result.owner_id,
+      file_id: result.file_id,
+      chunk_index: result.chunk_index,
+    }));
+  }
+
+  static async deleteScientificFileChunks(
+    collectionName: string,
+    fileId: number,
+  ): Promise<void> {
+    const client = await this.getClient();
+    const searchResults = await client.query({
+      collection_name: collectionName,
+      filter: `file_id == ${Number(fileId)}`,
+      output_fields: ['id'],
+    });
+
+    if (searchResults.data && searchResults.data.length > 0) {
+      const ids = searchResults.data.map((item: any) => item.id);
+      await client.delete({
+        collection_name: collectionName,
+        ids,
+      });
+      logger.info(`✅ Deleted ${ids.length} scientific chunks for file ${fileId}`);
+    }
+  }
 }
 
 
