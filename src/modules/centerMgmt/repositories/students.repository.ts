@@ -273,30 +273,34 @@ export class StudentsRepository {
     const listRes = await pool.query<TcStudentRow>(
       `SELECT st.* FROM tc_students st
        WHERE ${whereSql}
-       ORDER BY st.created_at DESC
+       ORDER BY st.created_at DESC, st.id DESC
        LIMIT $${params.length - 1} OFFSET $${params.length}`,
       params,
     );
 
-    const items: TcStudentListItem[] = [];
-    for (const student of listRes.rows) {
-      const groups = await pool.query<{
-        id: number;
-        name: string;
-        status: EnrollmentStatus;
-        member_no: number | null;
-        grade_name: string | null;
-      }>(
-        `SELECT g.id, g.name, sg.status, sg.member_no,
-                gr.name AS grade_name
-         FROM tc_student_groups sg
-         JOIN tc_groups g ON g.id = sg.group_id AND g.deleted_at IS NULL
-         LEFT JOIN grades gr ON gr.id = g.grade_id
-         WHERE sg.student_id = $1 AND sg.deleted_at IS NULL`,
-        [student.id],
-      );
-      items.push({ ...student, groups: groups.rows });
-    }
+    const groupsRes = await pool.query<{
+      student_id: number;
+      id: number;
+      name: string;
+      status: EnrollmentStatus;
+      member_no: number | null;
+      grade_name: string | null;
+    }>(
+      `SELECT sg.student_id, g.id, g.name, sg.status, sg.member_no,
+              gr.name AS grade_name
+       FROM tc_student_groups sg
+       JOIN tc_groups g ON g.id = sg.group_id AND g.deleted_at IS NULL
+       LEFT JOIN grades gr ON gr.id = g.grade_id
+       WHERE sg.student_id = ANY($1::int[]) AND sg.deleted_at IS NULL
+       ORDER BY g.name ASC`,
+      [listRes.rows.map((st) => st.id)],
+    );
+    const items: TcStudentListItem[] = listRes.rows.map((student) => ({
+      ...student,
+      groups: groupsRes.rows
+        .filter((g) => g.student_id === student.id)
+        .map(({ student_id: _studentId, ...group }) => group),
+    }));
 
     return { items, total };
   }
@@ -451,6 +455,51 @@ export class StudentsRepository {
     return result.rows[0] ?? null;
   }
 
+  /**
+   * بحث بكود السنتر المكتوب (كتابة يدوية أو قارئ باركود). الأكواد القديمة ممكن تتكرر
+   * عند نفس المدرس، فالأولوية للمسجّل في المجموعة المختارة.
+   */
+  static async findByCode(
+    code: string,
+    teacherId: number,
+    groupId: number,
+  ): Promise<{ student: TcStudentRow | null; ambiguous: boolean }> {
+    const result = await pool.query<TcStudentRow & { in_group: boolean }>(
+      `SELECT st.*, EXISTS (
+         SELECT 1 FROM tc_student_groups sg
+         WHERE sg.student_id = st.id AND sg.group_id = $3
+           AND sg.deleted_at IS NULL AND sg.status = 'active'
+       ) AS in_group
+       FROM tc_students st
+       WHERE st.teacher_id = $1 AND st.deleted_at IS NULL
+         AND UPPER(st.student_code) = UPPER($2)`,
+      [teacherId, code, groupId],
+    );
+    const inGroup = result.rows.filter((r) => r.in_group);
+    const matches = inGroup.length ? inGroup : result.rows;
+    if (matches.length !== 1) return { student: null, ambiguous: matches.length > 1 };
+    return { student: matches[0], ambiguous: false };
+  }
+
+  static async findActiveIds(ids: number[], teacherId: number): Promise<Set<number>> {
+    const result = await pool.query<{ id: number }>(
+      `SELECT id FROM tc_students
+       WHERE id = ANY($1::int[]) AND teacher_id = $2 AND deleted_at IS NULL AND is_active = TRUE`,
+      [ids, teacherId],
+    );
+    return new Set(result.rows.map((r) => r.id));
+  }
+
+  static async findEnrolledIds(ids: number[], groupId: number): Promise<Set<number>> {
+    const result = await pool.query<{ student_id: number }>(
+      `SELECT student_id FROM tc_student_groups
+       WHERE student_id = ANY($1::int[]) AND group_id = $2
+         AND deleted_at IS NULL AND status = 'active'`,
+      [ids, groupId],
+    );
+    return new Set(result.rows.map((r) => r.student_id));
+  }
+
   static async findByQrTokenPublic(qrToken: string): Promise<TcStudentRow | null> {
     const result = await pool.query<TcStudentRow>(
       `SELECT st.*
@@ -475,16 +524,24 @@ export class StudentsRepository {
     return result.rows[0] ?? null;
   }
 
-  static async countByTeacher(teacherId: number): Promise<{ total: number; active: number }> {
-    const result = await pool.query<{ total: string; active: string }>(
+  static async countByTeacher(
+    teacherId: number,
+  ): Promise<{ total: number; active: number; enrolled: number }> {
+    const result = await pool.query<{ total: string; active: string; enrolled: string }>(
       `SELECT
          COUNT(*)::text AS total,
-         COUNT(*) FILTER (WHERE is_active)::text AS active
-       FROM tc_students
-       WHERE teacher_id = $1 AND deleted_at IS NULL`,
+         COUNT(*) FILTER (WHERE st.is_active)::text AS active,
+         COUNT(*) FILTER (WHERE st.is_active AND EXISTS (
+           SELECT 1 FROM tc_student_groups sg
+           JOIN tc_groups g ON g.id = sg.group_id AND g.deleted_at IS NULL
+           WHERE sg.student_id = st.id AND sg.deleted_at IS NULL AND sg.status = 'active'
+         ))::text AS enrolled
+       FROM tc_students st
+       WHERE st.teacher_id = $1 AND st.deleted_at IS NULL`,
       [teacherId],
     );
     return {
+      enrolled: parseInt(result.rows[0]?.enrolled ?? '0', 10),
       total: parseInt(result.rows[0]?.total ?? '0', 10),
       active: parseInt(result.rows[0]?.active ?? '0', 10),
     };

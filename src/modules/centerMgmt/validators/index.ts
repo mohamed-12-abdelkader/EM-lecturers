@@ -84,10 +84,20 @@ export const CreatePaymentSchema = z.object({
   paid_at: z.string().optional().nullable(),
 });
 
+/** YYYY-MM-DD (ويقبل تاريخ بوقت ويأخذ اليوم فقط). تاريخ غير حقيقي كان بيرجّع 500 من قاعدة البيانات. */
+export const isoDateSchema = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}/, 'التاريخ غير صالح')
+  .transform((v) => v.slice(0, 10))
+  .refine((v) => {
+    const d = new Date(`${v}T00:00:00Z`);
+    return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v;
+  }, 'التاريخ غير صالح');
+
 export const ManualAttendanceSchema = z.object({
   group_id: z.coerce.number().int().positive(),
   student_id: z.coerce.number().int().positive(),
-  attendance_date: z.string().min(8).max(20),
+  attendance_date: isoDateSchema,
   status: z.enum(['present', 'absent', 'late', 'excused']),
   notes: z.string().max(1000).optional().nullable(),
   allow_exception: z.boolean().optional(),
@@ -95,7 +105,7 @@ export const ManualAttendanceSchema = z.object({
 
 export const BulkAttendanceSchema = z.object({
   group_id: z.coerce.number().int().positive(),
-  attendance_date: z.string().min(8).max(20),
+  attendance_date: isoDateSchema,
   allow_exception: z.boolean().optional(),
   records: z
     .array(
@@ -104,22 +114,26 @@ export const BulkAttendanceSchema = z.object({
         status: z.enum(['present', 'absent', 'late', 'excused']),
         notes: z.string().max(1000).optional().nullable(),
         allow_exception: z.boolean().optional(),
+        /** لا يغيّر تسجيلاً موجوداً: للغياب الافتراضي حتى لا يمسح مسح QR من جهاز آخر */
+        only_if_missing: z.boolean().optional(),
       }),
     )
     .min(1)
-    .max(500),
+    .max(2000),
 });
 
 export const ScanAttendanceSchema = z.object({
   qr_token: z.string().min(1).optional(),
   qr_payload: z.string().min(1).optional(),
+  /** كود السنتر المكتوب يدوياً أو من قارئ باركود */
+  student_code: z.string().trim().min(1).max(200).optional(),
   group_id: z.coerce.number().int().positive(),
-  attendance_date: z.string().min(8).max(20).optional(),
+  attendance_date: isoDateSchema.optional(),
   status: z.enum(['present', 'late']).optional(),
   notes: z.string().max(1000).optional().nullable(),
   allow_exception: z.boolean().optional(),
-}).refine((d) => Boolean(d.qr_token || d.qr_payload), {
-  message: 'qr_token or qr_payload is required',
+}).refine((d) => Boolean(d.qr_token || d.qr_payload || d.student_code), {
+  message: 'qr_token or qr_payload or student_code is required',
 });
 
 export const UpdateCenterSettingsSchema = z.object({

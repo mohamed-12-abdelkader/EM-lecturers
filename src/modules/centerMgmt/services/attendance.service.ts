@@ -1,20 +1,25 @@
 import { HttpError } from '../../../utils';
 import { ActivityLogsRepository } from '../repositories/activityLogs.repository';
+import { platformDateIso, platformYearMonth } from '../utils/platformDate';
 import { extractQrToken } from '../utils/studentQr';
 import { weekRangeContaining } from '../utils/weekRange';
-import { AttendanceRepository, arabicDayName } from '../repositories/attendance.repository';
+import {
+  AttendanceRepository,
+  arabicDayName,
+  type BulkAttendanceRecord,
+} from '../repositories/attendance.repository';
 import { GroupsRepository } from '../repositories/groups.repository';
-import { SettingsRepository } from '../repositories/settings.repository';
+import { SettingsRepository, type TcCenterSettingsRow } from '../repositories/settings.repository';
 import { StudentsRepository } from '../repositories/students.repository';
 import { SubscriptionsRepository } from '../repositories/subscriptions.repository';
-import type { AttendanceStatus, TcGroupRow } from '../types';
-
-function todayIso(): string {
-  return new Date().toISOString().slice(0, 10);
-}
+import type { AttendanceStatus, TcGroupRow, TcStudentRow } from '../types';
 
 function parseQrToken(input: { qr_token?: string; qr_payload?: string }): string | null {
   return extractQrToken(input.qr_token) || extractQrToken(input.qr_payload);
+}
+
+function toLatinDigits(value: string): string {
+  return value.replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660));
 }
 
 function normalizeArabicDay(day: string): string {
@@ -30,42 +35,42 @@ function isScheduledDay(group: TcGroupRow, attendanceDate: string): boolean {
   return days.includes(dayName);
 }
 
-async function assertCanMark(
-  teacherId: number,
-  group: TcGroupRow,
-  studentId: number,
-  attendanceDate: string,
-  status: AttendanceStatus,
-  opts: { allowException?: boolean } = {},
-) {
-  const settings = await SettingsRepository.getOrCreate(teacherId);
-  const enrolled = await StudentsRepository.isEnrolled(studentId, group.id);
-
-  if (settings.attendance_mode === 'group_schedule') {
-    if (!enrolled) {
-      throw new HttpError(400, 'الطالب غير مسجل في هذه المجموعة');
+/** سبب منع تسجيل الحضور، أو null لو مسموح. نفس القاعدة لليدوي والجماعي والـ QR. */
+function markRefusal(input: {
+  settings: TcCenterSettingsRow;
+  group: TcGroupRow;
+  attendanceDate: string;
+  status: AttendanceStatus;
+  enrolled: boolean;
+  /** طالب فعّال عند نفس المدرس (مطلوب للحضور المرن خارج مجموعته) */
+  activeStudent: boolean;
+  allowException: boolean;
+}): HttpError | null {
+  if (input.settings.attendance_mode === 'group_schedule') {
+    if (!input.enrolled) {
+      return new HttpError(400, 'الطالب غير مسجل في هذه المجموعة', { code: 'NOT_ENROLLED' });
     }
-    if (['present', 'late'].includes(status) && !isScheduledDay(group, attendanceDate)) {
-      if (!opts.allowException) {
-        throw new HttpError(
-          400,
-          'هذا اليوم ليس من مواعيد المجموعة. فعّل الاستثناء أو استخدم نظام الحضور المرن.',
-          { code: 'NOT_SCHEDULED_DAY', day: arabicDayName(attendanceDate), days: group.days },
-        );
-      }
+    if (
+      ['present', 'late'].includes(input.status) &&
+      !input.allowException &&
+      !isScheduledDay(input.group, input.attendanceDate)
+    ) {
+      return new HttpError(
+        400,
+        'هذا اليوم ليس من مواعيد المجموعة. فعّل الاستثناء أو استخدم نظام الحضور المرن.',
+        {
+          code: 'NOT_SCHEDULED_DAY',
+          day: arabicDayName(input.attendanceDate),
+          days: input.group.days,
+        },
+      );
     }
-    return { settings, enrolled, mode: settings.attendance_mode };
+    return null;
   }
 
-  // flexible_weekly: allow any active group of the same teacher
-  if (!enrolled) {
-    const student = await StudentsRepository.findById(studentId, teacherId);
-    if (!student || !student.is_active) {
-      throw new HttpError(404, 'الطالب غير موجود');
-    }
-  }
-
-  return { settings, enrolled, mode: settings.attendance_mode };
+  // flexible_weekly: أي مجموعة عند نفس المدرس
+  if (!input.enrolled && !input.activeStudent) return new HttpError(404, 'الطالب غير موجود');
+  return null;
 }
 
 export class AttendanceService {
@@ -81,17 +86,24 @@ export class AttendanceService {
       allow_exception?: boolean;
     },
   ) {
-    const group = await GroupsRepository.findById(input.group_id, teacherId);
+    const [group, settings, enrolled, active] = await Promise.all([
+      GroupsRepository.findById(input.group_id, teacherId),
+      SettingsRepository.getOrCreate(teacherId),
+      StudentsRepository.findEnrolledIds([input.student_id], input.group_id),
+      StudentsRepository.findActiveIds([input.student_id], teacherId),
+    ]);
     if (!group) throw new HttpError(404, 'المجموعة غير موجودة');
 
-    await assertCanMark(
-      teacherId,
+    const refusal = markRefusal({
+      settings,
       group,
-      input.student_id,
-      input.attendance_date,
-      input.status,
-      { allowException: input.allow_exception === true },
-    );
+      attendanceDate: input.attendance_date,
+      status: input.status,
+      enrolled: enrolled.has(input.student_id),
+      activeStudent: active.has(input.student_id),
+      allowException: input.allow_exception === true,
+    });
+    if (refusal) throw refusal;
 
     const record = await AttendanceRepository.upsert({
       teacherId,
@@ -133,43 +145,53 @@ export class AttendanceService {
         status: AttendanceStatus;
         notes?: string | null;
         allow_exception?: boolean;
+        only_if_missing?: boolean;
       }>;
       allow_exception?: boolean;
     },
   ) {
-    const group = await GroupsRepository.findById(input.group_id, teacherId);
+    const studentIds = input.records.map((r) => r.student_id);
+    const [group, settings, enrolled, active] = await Promise.all([
+      GroupsRepository.findById(input.group_id, teacherId),
+      SettingsRepository.getOrCreate(teacherId),
+      StudentsRepository.findEnrolledIds(studentIds, input.group_id),
+      StudentsRepository.findActiveIds(studentIds, teacherId),
+    ]);
     if (!group) throw new HttpError(404, 'المجموعة غير موجودة');
 
-    const settings = await SettingsRepository.getOrCreate(teacherId);
     const defaultException = input.allow_exception === true;
-    const saved = [];
+    const accepted: BulkAttendanceRecord[] = [];
     const skipped: Array<{ student_id: number; reason: string }> = [];
 
     for (const r of input.records) {
-      try {
-        await assertCanMark(teacherId, group, r.student_id, input.attendance_date, r.status, {
-          allowException: r.allow_exception === true || defaultException,
-        });
-      } catch (err) {
-        if (err instanceof HttpError && err.status === 400) {
-          skipped.push({ student_id: r.student_id, reason: err.message });
-          continue;
-        }
-        throw err;
-      }
-
-      const row = await AttendanceRepository.upsert({
-        teacherId,
-        groupId: input.group_id,
-        studentId: r.student_id,
+      const refusal = markRefusal({
+        settings,
+        group,
         attendanceDate: input.attendance_date,
         status: r.status,
-        method: 'manual',
-        notes: r.notes,
-        recordedBy: actorUserId,
+        enrolled: enrolled.has(r.student_id),
+        activeStudent: active.has(r.student_id),
+        allowException: r.allow_exception === true || defaultException,
       });
-      saved.push(row);
+      if (refusal) {
+        skipped.push({ student_id: r.student_id, reason: refusal.message });
+        continue;
+      }
+      accepted.push({
+        studentId: r.student_id,
+        status: r.status,
+        notes: r.notes,
+        onlyIfMissing: r.only_if_missing === true,
+      });
     }
+
+    const saved = await AttendanceRepository.bulkUpsert({
+      teacherId,
+      groupId: input.group_id,
+      attendanceDate: input.attendance_date,
+      recordedBy: actorUserId,
+      records: accepted,
+    });
 
     await ActivityLogsRepository.log({
       teacherId,
@@ -194,6 +216,7 @@ export class AttendanceService {
     input: {
       qr_token?: string;
       qr_payload?: string;
+      student_code?: string;
       group_id: number;
       attendance_date?: string;
       status?: 'present' | 'late';
@@ -201,51 +224,95 @@ export class AttendanceService {
       allow_exception?: boolean;
     },
   ) {
-    const token = parseQrToken(input);
-    if (!token) throw new HttpError(400, 'QR غير صالح');
+    // الكود المكتوب ممكن يكون هو نفسه الـ token (قارئ باركود بيكتب محتوى الـ QR)
+    const token = parseQrToken(input) || extractQrToken(input.student_code);
+    const code = toLatinDigits(input.student_code ?? '').trim();
+    if (!token && !code) throw new HttpError(400, 'QR غير صالح', { code: 'INVALID_QR' });
 
-    const group = await GroupsRepository.findById(input.group_id, teacherId);
+    const [group, settings, student] = await Promise.all([
+      GroupsRepository.findById(input.group_id, teacherId),
+      SettingsRepository.getOrCreate(teacherId),
+      token
+        ? StudentsRepository.findByQrToken(token, teacherId)
+        : this.findByCode(teacherId, input.group_id, code),
+    ]);
     if (!group) throw new HttpError(404, 'المجموعة غير موجودة');
+    if (!student) {
+      throw new HttpError(
+        404,
+        token ? 'الطالب غير موجود لهذا الـ QR' : 'لا يوجد طالب بهذا الكود',
+        { code: 'STUDENT_NOT_FOUND' },
+      );
+    }
 
-    const student = await StudentsRepository.findByQrToken(token, teacherId);
-    if (!student) throw new HttpError(404, 'الطالب غير موجود لهذا الـ QR');
-
-    const date = input.attendance_date || todayIso();
+    const date = input.attendance_date || platformDateIso();
     const status = input.status ?? 'present';
+    const studentInfo = {
+      id: student.id,
+      full_name: student.full_name,
+      student_code: student.student_code,
+      phone: student.phone,
+    };
 
-    await assertCanMark(teacherId, group, student.id, date, status, {
+    const enrolled = await StudentsRepository.isEnrolled(student.id, group.id);
+    const refusal = markRefusal({
+      settings,
+      group,
+      attendanceDate: date,
+      status,
+      enrolled,
+      activeStudent: student.is_active,
       allowException: input.allow_exception === true,
     });
+    if (refusal) {
+      throw new HttpError(refusal.status, refusal.message, {
+        ...(refusal.details as Record<string, unknown> | undefined),
+        student: studentInfo,
+      });
+    }
 
-    const record = await AttendanceRepository.upsert({
+    const { record, alreadyRecorded, previousStatus } = await AttendanceRepository.recordScan({
       teacherId,
       groupId: input.group_id,
       studentId: student.id,
       attendanceDate: date,
       status,
-      method: 'qr',
       notes: input.notes,
       recordedBy: actorUserId,
     });
 
-    await ActivityLogsRepository.log({
-      teacherId,
-      actorUserId,
-      action: 'attendance.scan',
-      entityType: 'tc_attendance',
-      entityId: record.id,
-      meta: { student_id: student.id, group_id: input.group_id, date },
-    });
+    if (!alreadyRecorded) {
+      await ActivityLogsRepository.log({
+        teacherId,
+        actorUserId,
+        action: 'attendance.scan',
+        entityType: 'tc_attendance',
+        entityId: record.id,
+        meta: { student_id: student.id, group_id: input.group_id, date },
+      });
+    }
 
     return {
       attendance: record,
-      student: {
-        id: student.id,
-        full_name: student.full_name,
-        student_code: student.student_code,
-        phone: student.phone,
-      },
+      already_recorded: alreadyRecorded,
+      previous_status: previousStatus,
+      enrolled,
+      student: studentInfo,
     };
+  }
+
+  private static async findByCode(
+    teacherId: number,
+    groupId: number,
+    code: string,
+  ): Promise<TcStudentRow | null> {
+    const { student, ambiguous } = await StudentsRepository.findByCode(code, teacherId, groupId);
+    if (ambiguous) {
+      throw new HttpError(409, 'أكثر من طالب بنفس الكود. سجّله من القائمة بالاسم.', {
+        code: 'AMBIGUOUS_CODE',
+      });
+    }
+    return student;
   }
 
   static listByDate(teacherId: number, groupId: number, date: string) {
@@ -322,7 +389,7 @@ export class AttendanceService {
     opts: { week_start?: string; group_id?: number; search?: string } = {},
   ) {
     const settings = await SettingsRepository.getOrCreate(teacherId);
-    const anchor = opts.week_start || todayIso();
+    const anchor = opts.week_start || platformDateIso();
     const range = weekRangeContaining(anchor, settings.week_starts_on);
     const students = await AttendanceRepository.weeklyCompliance(teacherId, {
       weekStart: range.week_start,
@@ -354,38 +421,42 @@ export class AttendanceService {
     teacherId: number,
     opts: { from: string; to: string; group_id?: number },
   ) {
-    const stats = await AttendanceRepository.periodStats(
-      teacherId,
-      opts.from,
-      opts.to,
-      opts.group_id,
-    );
-    const rankingsTop = await AttendanceRepository.rankings(teacherId, {
+    const perStudentDay = await this.countsPerStudentDay(teacherId, opts.group_id);
+    const range = {
       from: opts.from,
       to: opts.to,
       groupId: opts.group_id,
-      orderBy: 'most_present',
       limit: 5,
-    });
-    const rankingsAbsent = await AttendanceRepository.rankings(teacherId, {
-      from: opts.from,
-      to: opts.to,
-      groupId: opts.group_id,
-      orderBy: 'most_absent',
-      limit: 5,
-    });
+      perStudentDay,
+    };
+    const [stats, topPresent, topAbsent] = await Promise.all([
+      AttendanceRepository.periodStats(teacherId, opts.from, opts.to, {
+        groupId: opts.group_id,
+        perStudentDay,
+      }),
+      AttendanceRepository.rankings(teacherId, { ...range, orderBy: 'most_present' }),
+      AttendanceRepository.rankings(teacherId, { ...range, orderBy: 'most_absent' }),
+    ]);
 
     return {
       from: opts.from,
       to: opts.to,
       group_id: opts.group_id ?? null,
       stats,
-      top_committed: rankingsTop,
-      most_absent: rankingsAbsent,
+      // من غير أصحاب الصفر: طالب بدون غياب مش مكانه قائمة الأكثر غياباً
+      top_committed: topPresent.filter((r) => r.present + r.late > 0),
+      most_absent: topAbsent.filter((r) => r.absent > 0),
     };
   }
 
-  static rankings(
+  /** الحضور المرن عبر كل المجموعات: الطالب يتحسب مرة واحدة في اليوم. */
+  private static async countsPerStudentDay(teacherId: number, groupId?: number): Promise<boolean> {
+    if (groupId) return false;
+    const settings = await SettingsRepository.getOrCreate(teacherId);
+    return settings.attendance_mode === 'flexible_weekly';
+  }
+
+  static async rankings(
     teacherId: number,
     opts: {
       from: string;
@@ -403,23 +474,24 @@ export class AttendanceService {
       orderBy: opts.order_by ?? 'most_present',
       limit: opts.limit,
       search: opts.search,
+      perStudentDay: await this.countsPerStudentDay(teacherId, opts.group_id),
     });
   }
 }
 
 export class DashboardService {
   static async get(teacherId: number) {
-    const now = new Date();
-    const year = now.getFullYear();
-    const month = now.getMonth() + 1;
-    const today = todayIso();
+    const { year, month } = platformYearMonth();
+    const today = platformDateIso();
     const settings = await SettingsRepository.getOrCreate(teacherId);
 
     const [groupsCount, studentCounts, finances, todayAttendance, weekly] = await Promise.all([
       GroupsRepository.countByTeacher(teacherId),
       StudentsRepository.countByTeacher(teacherId),
       SubscriptionsRepository.monthSummary(teacherId, year, month),
-      AttendanceRepository.todaySummary(teacherId, today),
+      AttendanceRepository.todaySummary(teacherId, today, {
+        perStudentDay: settings.attendance_mode === 'flexible_weekly',
+      }),
       settings.attendance_mode === 'flexible_weekly'
         ? AttendanceService.weeklyBoard(teacherId)
         : Promise.resolve(null),
@@ -429,6 +501,9 @@ export class DashboardService {
       groups_count: groupsCount,
       students_count: studentCounts.total,
       active_students_count: studentCounts.active,
+      enrolled_students_count: studentCounts.enrolled,
+      unassigned_students_count: studentCounts.active - studentCounts.enrolled,
+      today,
       current_month: { year, month },
       finances,
       today_attendance: todayAttendance,

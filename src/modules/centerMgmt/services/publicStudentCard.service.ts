@@ -4,6 +4,7 @@ import { AttendanceRepository } from '../repositories/attendance.repository';
 import { ExamsRepository } from '../repositories/exams.repository';
 import { StudentsRepository } from '../repositories/students.repository';
 import type { AttendanceStatus, TcStudentRow } from '../types';
+import { platformYearMonth } from '../utils/platformDate';
 
 const PAYMENT_AR: Record<string, string> = {
   paid: 'مدفوع',
@@ -116,9 +117,7 @@ export class PublicStudentCardService {
   }
 
   static async getForStudent(student: TcStudentRow): Promise<PublicStudentCard> {
-    const now = new Date();
-    const year = now.getFullYear();
-    const month = now.getMonth() + 1;
+    const { year, month } = platformYearMonth();
 
     const [teacherRes, attendance, exams, payments, recent] = await Promise.all([
       pool.query<{ name: string }>(`SELECT name FROM users WHERE id = $1`, [student.teacher_id]),

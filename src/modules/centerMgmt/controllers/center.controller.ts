@@ -28,6 +28,7 @@ import {
   UpdateSubscriptionSchema,
   UpsertCardDesignSchema,
   UpsertExamGradesSchema,
+  isoDateSchema,
 } from '../validators';
 
 const CENTER_ROLES = ['teacher', 'admin'] as const;
@@ -43,6 +44,11 @@ function handleServiceError(res: Response, error: unknown) {
   throw error;
 }
 
+/** كل القوائم بترجع page/limit/totalPages عشان الواجهة تعرف تكمل الصفحات. */
+function paged<T extends { total: number }>(data: T, page: number, limit: number) {
+  return { ...data, page, limit, totalPages: Math.max(1, Math.ceil(data.total / limit)) };
+}
+
 function actorId(req: Request): number {
   return req.user!.id;
 }
@@ -52,6 +58,18 @@ export const centerRouter = Router();
 centerRouter.use(authMiddleware([...CENTER_ROLES]));
 centerRouter.use((req, _res, next) => {
   (req as Request & { teacherId?: number }).teacherId = resolveTeacherId(req);
+  next();
+});
+
+// تاريخ غير صالح في الرابط = 400 واضح بدل خطأ 500 من قاعدة البيانات
+centerRouter.use((req, res, next) => {
+  for (const key of ['date', 'from', 'to', 'week_start']) {
+    const value = req.query[key];
+    if (value === undefined || value === '') continue;
+    if (!isoDateSchema.safeParse(value).success) {
+      return res.status(400).json({ success: false, message: 'التاريخ غير صالح' });
+    }
+  }
   next();
 });
 
@@ -69,20 +87,20 @@ centerRouter.get(
   '/groups',
   asyncWrapper(async (req: Request, res: Response) => {
     const teacherId = getTeacherId(req);
-    const page = parseNumberInput(req.query.page as string) ?? 1;
-    const limit = parseNumberInput(req.query.limit as string) ?? 50;
+    const page = Math.max(1, parseNumberInput(req.query.page as string) ?? 1);
+    const limit = Math.min(100, Math.max(1, parseNumberInput(req.query.limit as string) ?? 50));
     const status = req.query.status === 'paused' || req.query.status === 'active'
       ? req.query.status
       : undefined;
     const search = typeof req.query.search === 'string' ? req.query.search : undefined;
 
     const data = await GroupsService.list(teacherId, {
-      page: Math.max(1, page),
-      limit: Math.min(100, Math.max(1, limit)),
+      page,
+      limit,
       status,
       search,
     });
-    res.json({ success: true, ...data });
+    res.json({ success: true, ...paged(data, page, limit) });
   }),
 );
 
@@ -424,21 +442,21 @@ centerRouter.get(
   '/students',
   asyncWrapper(async (req: Request, res: Response) => {
     const teacherId = getTeacherId(req);
-    const page = parseNumberInput(req.query.page as string) ?? 1;
-    const limit = parseNumberInput(req.query.limit as string) ?? 50;
+    const page = Math.max(1, parseNumberInput(req.query.page as string) ?? 1);
+    const limit = Math.min(1000, Math.max(1, parseNumberInput(req.query.limit as string) ?? 50));
     const groupId = parseNumberInput(req.query.group_id as string) ?? undefined;
     const search = typeof req.query.search === 'string' ? req.query.search : undefined;
     const isActive =
       req.query.is_active === 'true' ? true : req.query.is_active === 'false' ? false : undefined;
 
     const data = await StudentsService.list(teacherId, {
-      page: Math.max(1, page),
-      limit: Math.min(100, Math.max(1, limit)),
+      page,
+      limit,
       groupId: groupId ?? undefined,
       search,
       isActive,
     });
-    res.json({ success: true, ...data });
+    res.json({ success: true, ...paged(data, page, limit) });
   }),
 );
 
@@ -838,17 +856,17 @@ centerRouter.post(
 centerRouter.get(
   '/billing/payments',
   asyncWrapper(async (req: Request, res: Response) => {
-    const page = parseNumberInput(req.query.page as string) ?? 1;
-    const limit = parseNumberInput(req.query.limit as string) ?? 50;
+    const page = Math.max(1, parseNumberInput(req.query.page as string) ?? 1);
+    const limit = Math.min(100, Math.max(1, parseNumberInput(req.query.limit as string) ?? 50));
     const data = await PaymentsService.list(getTeacherId(req), {
       year: parseNumberInput(req.query.year as string) ?? undefined,
       month: parseNumberInput(req.query.month as string) ?? undefined,
       studentId: parseNumberInput(req.query.student_id as string) ?? undefined,
       groupId: parseNumberInput(req.query.group_id as string) ?? undefined,
-      page: Math.max(1, page),
-      limit: Math.min(100, Math.max(1, limit)),
+      page,
+      limit,
     });
-    res.json({ success: true, ...data });
+    res.json({ success: true, ...paged(data, page, limit) });
   }),
 );
 
@@ -918,7 +936,11 @@ centerRouter.post(
         actorId(req),
         parsed.data,
       );
-      res.status(201).json({ success: true, message: 'تم تسجيل الحضور بالـ QR', data });
+      res.status(201).json({
+        success: true,
+        message: data.already_recorded ? 'مسجّل بالفعل' : 'تم تسجيل الحضور بالـ QR',
+        data,
+      });
     } catch (error) {
       handleServiceError(res, error);
     }

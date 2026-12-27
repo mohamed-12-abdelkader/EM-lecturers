@@ -7,12 +7,8 @@ import { StudentsRepository } from '../repositories/students.repository';
 import { SubscriptionsRepository } from '../repositories/subscriptions.repository';
 import type { SubscriptionStatus } from '../types';
 import { PublicStudentCardService } from './publicStudentCard.service';
+import { platformYearMonth } from '../utils/platformDate';
 import { buildStudentQr } from '../utils/studentQr';
-
-function currentYearMonth() {
-  const now = new Date();
-  return { year: now.getFullYear(), month: now.getMonth() + 1 };
-}
 
 export class GroupsService {
   static async create(
@@ -170,7 +166,7 @@ export class StudentsService {
     });
 
     // إنشاء اشتراك الشهر الحالي إن وُجد شهر مفتوح أو دائماً
-    const { year, month } = currentYearMonth();
+    const { year, month } = platformYearMonth();
     const status = input.payment_status ?? 'unpaid';
     const amountDue = Number(group.monthly_fee);
     let amountPaid = 0;
@@ -290,7 +286,7 @@ export class StudentsService {
 
     const enrollment = await StudentsRepository.enroll(studentId, groupId);
 
-    const { year, month } = currentYearMonth();
+    const { year, month } = platformYearMonth();
     await SubscriptionsRepository.openMonth({ teacherId, year, month, openedBy: actorUserId });
     await SubscriptionsRepository.upsertSubscription({
       teacherId,

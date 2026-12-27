@@ -112,6 +112,7 @@ export class GroupsRepository {
               (
                 SELECT COUNT(*)::int
                 FROM tc_student_groups sg
+                JOIN tc_students st ON st.id = sg.student_id AND st.deleted_at IS NULL
                 WHERE sg.group_id = g.id AND sg.deleted_at IS NULL AND sg.status = 'active'
               ) AS students_count
        FROM tc_groups g
@@ -156,13 +157,14 @@ export class GroupsRepository {
               (
                 SELECT COUNT(*)::int
                 FROM tc_student_groups sg
+                JOIN tc_students st ON st.id = sg.student_id AND st.deleted_at IS NULL
                 WHERE sg.group_id = g.id AND sg.deleted_at IS NULL AND sg.status = 'active'
               ) AS students_count
        FROM tc_groups g
        LEFT JOIN grades gr ON gr.id = g.grade_id
        LEFT JOIN subjects s ON s.id = g.subject_id
        WHERE ${whereSql}
-       ORDER BY g.created_at DESC
+       ORDER BY g.created_at DESC, g.id DESC
        LIMIT $${params.length - 1} OFFSET $${params.length}`,
       params,
     );
