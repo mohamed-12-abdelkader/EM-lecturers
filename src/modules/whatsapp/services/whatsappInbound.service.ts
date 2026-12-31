@@ -11,6 +11,11 @@ import type {
   WaServiceRow,
 } from '../automations/types';
 import { logger } from '../../../utils';
+import {
+  handleCampaignReply,
+  handleDeliveryEvent,
+  isDeliveryEvent,
+} from '../campaigns/inbound';
 
 
 export interface WhatsAppWebhookPayload {
@@ -82,6 +87,10 @@ export class WhatsAppInboundService {
     conversationId?: number | null;
     serviceKey?: string | null;
   }> {
+    if (isDeliveryEvent(payload.type) && (await handleDeliveryEvent(payload))) {
+      return { ok: true };
+    }
+
     const sessionSlug = String(payload.session_id || '').trim();
     const fromRaw = String(payload.from || '').trim();
     const body = String(payload.body || '');
@@ -300,6 +309,9 @@ export class WhatsAppInboundService {
   }): Promise<void> {
     // Teacher notification numbers only send. A parent reply is stored and gets no answer.
     if (ctx.isTeacherOwned) return;
+
+    const campaignReply = await handleCampaignReply(ctx);
+    if (campaignReply.optedOut) return;
 
     const handlerResult = await dispatchInbound({
       sessionSlug: ctx.sessionSlug,

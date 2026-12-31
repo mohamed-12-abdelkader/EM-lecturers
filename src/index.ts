@@ -203,6 +203,9 @@ const startServer = async () => {
     );
     startAiSalesFollowupSweeper();
 
+    const { startCampaignWorker } = await import('./modules/whatsapp/campaigns/worker.js');
+    startCampaignWorker();
+
     const { startYoutubeUploadWorker } = await import('./workers/youtubeUploadWorker.js');
     startYoutubeUploadWorker();
 

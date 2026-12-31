@@ -396,12 +396,7 @@ export class AttendanceRepository {
       groups: string[];
     }>
   > {
-    const params: unknown[] = [
-      teacherId,
-      opts.weekStart,
-      opts.weekEnd,
-      opts.requiredSessions,
-    ];
+    const params: unknown[] = [teacherId, opts.weekStart, opts.weekEnd];
     const filters: string[] = [
       'st.teacher_id = $1',
       'st.deleted_at IS NULL',
@@ -410,7 +405,7 @@ export class AttendanceRepository {
          SELECT 1 FROM tc_student_groups sg
          JOIN tc_groups g ON g.id = sg.group_id AND g.deleted_at IS NULL AND g.teacher_id = $1
          WHERE sg.student_id = st.id AND sg.deleted_at IS NULL AND sg.status = 'active'
-         ${opts.groupId ? 'AND sg.group_id = $5' : ''}
+         ${opts.groupId ? 'AND sg.group_id = $4' : ''}
        )`,
     ];
 

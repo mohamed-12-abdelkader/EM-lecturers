@@ -18,6 +18,7 @@ import { SessionPoolService } from '../routing/sessionPool.service';
 import { SupportPolicyChatService } from '../automations/supportPolicy/policyChat.service';
 import { ParentsExamNotifyService } from '../automations/parentsExamNotify/service';
 import { TeachersManagementService } from '../automations/teachersManagement/service';
+import { campaignRouter } from '../campaigns/router';
 
 const teachersMediaDir = ensureUploadsDir('whatsapp-teachers');
 const teachersMediaUpload = multer({
@@ -47,6 +48,7 @@ export const whatsappAdminRouter = Router();
 
 whatsappAdminRouter.use(requireDefaultTenantMiddleware());
 whatsappAdminRouter.use(authMiddleware(['admin']));
+whatsappAdminRouter.use('/sales-agent/campaigns', campaignRouter);
 
 function gatewayError(err: unknown): never {
   if (axios.isAxiosError(err)) {

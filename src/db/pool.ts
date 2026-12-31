@@ -27,6 +27,14 @@ pool.on('error', (err) => {
   console.error('Unexpected error on idle client', err);
 });
 
+// A checked-out client can lose its connection (DB restart / network drop).
+// Without a listener, pg emits an unhandled 'error' and crashes the whole server.
+pool.on('connect', (client) => {
+  client.on('error', (err) => {
+    console.error('Database client connection error', err.message);
+  });
+});
+
 // Test connection on startup
 pool
   .query('SELECT NOW()')
