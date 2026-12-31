@@ -140,6 +140,8 @@ export function formatParentCardText(card: PublicStudentCard, qrToken: string): 
  * QR الطباعة/الحضور = الـ UUID فقط.
  * النص الطويل (بطاقة ولي الأمر) كان بيخلّي المربعات صغيرة جداً ومش بتتقرأ بكاميرا ضعيفة.
  * بيانات ولي الأمر تبقى عبر الصفحة العامة بالـ token، مش جوّه الـ QR.
+ * الحروف الكبيرة بتخلّي الـ QR في وضع alphanumeric: شبكة 29×29 بدل 37×37، فالمربع أكبر ~28%
+ * والقراءة أسرع ومن مسافة أبعد. الكروت القديمة (حروف صغيرة) شغالة زي ما هي.
  */
 export async function buildStudentQr(
   qrToken: string,
@@ -151,10 +153,10 @@ export async function buildStudentQr(
   const payload = String(qrToken || '')
     .trim()
     .toLowerCase();
-  const qrImageBase64 = await QRCode.toDataURL(payload, {
+  const qrImageBase64 = await QRCode.toDataURL(payload.toUpperCase(), {
     margin: 4,
     width: 1024,
-    errorCorrectionLevel: 'H',
+    errorCorrectionLevel: 'Q',
     color: { dark: '#000000', light: '#FFFFFF' },
   });
   return { payload, qrImageBase64 };
