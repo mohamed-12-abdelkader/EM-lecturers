@@ -2,6 +2,7 @@
 node_modules
 .next
 dist/
+!vendor/xlsx/dist/
 
 # Secrets / local env
 .env

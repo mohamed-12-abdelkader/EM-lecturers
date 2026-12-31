@@ -1,7 +1,12 @@
-import * as XLSX from 'xlsx';
-import type { CountryCode } from 'libphonenumber-js/max';
+import * as XLSX from '../../../../vendor/xlsx/xlsx';
 import { CAMPAIGN_LIMITS } from './constants';
-import { analyzePhones, checkCampaignPhone, type AnalyzedRow, type ImportSummary } from './phone';
+import {
+  analyzePhones,
+  checkCampaignPhone,
+  type AnalyzedRow,
+  type CountryCode,
+  type ImportSummary,
+} from './phone';
 
 export class ImportError extends Error {}
 

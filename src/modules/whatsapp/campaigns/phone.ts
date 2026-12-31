@@ -3,8 +3,10 @@ import {
   parsePhoneNumberFromString,
   type CountryCode,
   type PhoneNumber,
-} from 'libphonenumber-js/max';
+} from '../../../../vendor/libphonenumber-js/libphonenumber';
 import { normalizePhone } from '../gateway/whatsappContact';
+
+export type { CountryCode };
 
 export type PhoneCheck =
   | { ok: true; phone: string; country: string | null }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import * as XLSX from 'xlsx';
+import * as XLSX from '../../../../../vendor/xlsx/xlsx';
 import { classifySendError, extractProviderMessageId, retryBackoffSeconds } from '../errors';
 import { analyzeWorkbook, buildWorkbook, ImportError } from '../excel';
 import { advancePacing, effectiveMessageDelay, isOptOutMessage } from '../pacing';
